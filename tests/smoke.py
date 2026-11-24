@@ -1,0 +1,186 @@
+"""End-to-end smoke test; runs only local fixture servers and disposable data."""
+import base64, http.cookiejar, http.server, json, os, pathlib, socket, ssl, struct, subprocess, tempfile, threading, time, urllib.request, urllib.error
+
+# 自签测试证书（含 127.0.0.1 SAN，有效期至 2046），仅用于本地 HTTPS 夹具，验证 MITM 链路。
+CERT = '-----BEGIN CERTIFICATE-----\nMIIBmTCCAT+gAwIBAgIULN+3WaZurgb2vHxvdV/sYSXEq34wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEyNDE2MzYxM1oXDTQ2MTExOTE2\nMzYxM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEFNSoHzOn21QVzn76V09vyCpiHlASV9ytYr0RpONuvRbTFJsO/ZoZ0B8o\nnPrdHdiaJ5e6vJFuS+o3YuNeD3nwo6NvMG0wHQYDVR0OBBYEFKzJvDfhBvg8s21E\nVlcx+FpjXFh2MB8GA1UdIwQYMBaAFKzJvDfhBvg8s21EVlcx+FpjXFh2MA8GA1Ud\nEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49\nBAMCA0gAMEUCIQD+pGNIioRbiAeudNVnmt/U6F9wR2s27Z2Ud5bP4gfbagIgRfzJ\nTFZD6BtwV1L4XEcVryym1TVbPQW7wAZu8wkrdlc=\n-----END CERTIFICATE-----'
+KEY = '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZtYdaW55Wgdzcp9L\n9xBu2Qfjro/+ajbdViy4Rf5w6TWhRANCAAQU1KgfM6fbVBXOfvpXT2/IKmIeUBJX\n3K1ivRGk4269FtMUmw79mhnQHyic+t0d2Jonl7q8kW5L6jdi414PefCj\n-----END PRIVATE KEY-----'
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BINARY = ROOT / 'target/release/titangate'
+def ws_collect(port, cookie, pid, trigger, match, timeout=6):
+    """最小 RFC6455 客户端：完成升级握手后执行 trigger，读取文本帧直到 match 命中或超时。"""
+    key = base64.b64encode(os.urandom(16)).decode()
+    s = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+    try:
+        s.sendall((f'GET /api/projects/{pid}/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                   'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                   f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n'
+                   f'Cookie: {cookie}\r\n\r\n').encode())
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = s.recv(4096)
+            assert chunk, 'ws handshake closed'
+            buf += chunk
+        head, _, data = buf.partition(b'\r\n\r\n')
+        assert b' 101 ' in head.split(b'\r\n')[0], head
+        trigger()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            while len(data) < 2:
+                data += s.recv(4096)
+            opcode, length, off = data[0] & 0xf, data[1] & 0x7f, 2
+            if length == 126:
+                while len(data) < 4: data += s.recv(4096)
+                length, off = struct.unpack('>H', data[2:4])[0], 4
+            elif length == 127:
+                while len(data) < 10: data += s.recv(4096)
+                length, off = struct.unpack('>Q', data[2:10])[0], 10
+            while len(data) < off + length:
+                data += s.recv(4096)
+            payload, data = data[off:off+length], data[off+length:]
+            if opcode == 1:
+                event = json.loads(payload.decode())
+                if match(event):
+                    return event
+            elif opcode == 8:
+                break
+        raise AssertionError('expected ws event not received')
+    finally:
+        s.close()
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        assert 'Proxy-Authorization' not in self.headers
+        content = b'titangate-fixture-response'
+        self.send_response(200); self.send_header('Content-Length', str(len(content))); self.end_headers(); self.wfile.write(content)
+    def log_message(self,*args): pass
+server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
+    proc = None
+    def launch():
+        global proc
+        proc=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21488','--data-dir',directory],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen('http://127.0.0.1:21488/health',timeout=1); return
+            except Exception: time.sleep(.1)
+        raise AssertionError('application failed to start')
+    cookies=http.cookiejar.CookieJar(); client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+    def api(path,data=None,method=None):
+        req=urllib.request.Request('http://127.0.0.1:21488/api'+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'},method=method)
+        return json.load(client.open(req,timeout=10))
+    try:
+        launch()
+        html=urllib.request.urlopen('http://127.0.0.1:21488/').read(); assert b'assets/' in html
+        admin=dict(line.split(': ',1) for line in (pathlib.Path(directory)/'bootstrap/admin.txt').read_text().splitlines())
+        api('/login',admin)
+        project=api('/projects',{'name':'Smoke project','description':'local fixture','port':18350})
+        pid=project['id']
+        assert project['mitm'] is True and project['socks_port']==project['http_port'], project  # 解密默认开启；单端口
+        # 自定义端口与账号密码
+        custom=api('/projects',{'name':'Custom','port':18222,'username':'smoke_user','password':'smoke-Pass-9'})
+        assert custom['http_port']==18222 and custom['username']=='smoke_user', custom
+        custom_cred=api(f'/projects/{custom["id"]}/credentials',{})
+        assert ':18222' in custom_cred['http'] and 'smoke_user' in custom_cred['http'] and 'smoke-Pass-9' in custom_cred['instructions'], custom_cred
+        try:
+            api('/projects',{'name':'Dup port','port':18222}); raise AssertionError('duplicate port accepted')
+        except urllib.error.HTTPError as e: assert e.code==409
+        try:
+            api('/projects',{'name':'Bad user','username':'a:b'}); raise AssertionError('bad username accepted')
+        except urllib.error.HTTPError as e: assert e.code==400
+        api(f'/projects/{custom["id"]}/start',{})
+        target0=f'http://127.0.0.1:{server.server_port}/custom'
+        assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
+        # 编辑：运行中改名/换端口/换账密，监听自动重启到新端口
+        api(f'/projects/{custom["id"]}/settings',{'name':'Custom2','port':18223,'username':'smoke_user2','password':'smoke-Pass-10','mitm':False})
+        edited=next(p for p in api('/projects') if p['id']==custom['id'])
+        assert edited['name']=='Custom2' and edited['http_port']==18223 and edited['username']=='smoke_user2' and not edited['mitm'], edited
+        c2=api(f'/projects/{custom["id"]}/credentials',{})
+        assert ':18223' in c2['http'] and 'smoke_user2:P' not in c2['http'] and 'smoke_user2' in c2['http'], c2
+        assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',c2['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
+        reused=api('/projects',{'name':'Reuse','port':18222})  # 旧端口改走后可被新项目占用
+        # 删除：监听停止、流量与抓包文件一并清除
+        api(f'/projects/{reused["id"]}/start',{})
+        rc=api(f'/projects/{reused["id"]}/credentials',{})
+        assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',rc['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
+        rid_flow=api(f'/projects/{reused["id"]}/flows')[0]['id']
+        api(f'/projects/{reused["id"]}',method='DELETE')
+        assert not (pathlib.Path(directory)/'captures'/f'{rid_flow}.json').exists()
+        try:
+            api(f'/projects/{reused["id"]}/credentials',{}); raise AssertionError('deleted project resolvable')
+        except urllib.error.HTTPError as e: assert e.code==404
+        assert all(p['id']!=reused['id'] for p in api('/projects'))
+        freed=api('/projects',{'name':'Port freed','port':18222})  # 删除后端口可复用
+        assert freed['http_port']==18222
+        # 关闭解密以验证默认隧道行为
+        api(f'/projects/{pid}/settings',{'mitm':False})
+        cred=api(f'/projects/{pid}/credentials',{})
+        assert cred['socks'].endswith(':'+str(project['http_port'])), cred  # SOCKS5 与 HTTP 同端口
+        api(f'/projects/{pid}/start',{})
+        target=f'http://127.0.0.1:{server.server_port}/hello'
+        def curl(proxy,*extra):
+            return subprocess.run(['curl','--silent','--show-error','--max-time','5','--noproxy','','--proxy',proxy,*extra,target],capture_output=True,check=True).stdout
+        assert curl(cred['http'])==b'titangate-fixture-response'
+        denied=curl(f'http://127.0.0.1:{project["http_port"]}','-o','/dev/null','-w','%{http_code}')
+        assert denied==b'407'
+        assert curl(cred['socks'])==b'titangate-fixture-response'
+        # CONNECT tunnel test with an HTTP fixture behind it.
+        assert curl(cred['http'],'--proxytunnel')==b'titangate-fixture-response'
+        for _ in range(30):
+            records=api(f'/projects/{pid}/flows')
+            if len(records)>=3:break
+            time.sleep(.1)
+        assert {r['method'] for r in records}>={'GET','CONNECT','SOCKS5'},records
+        record=next(r for r in records if r['method']=='GET')
+        detail=api(f'/projects/{pid}/flows/{record["id"]}')
+        assert 'titangate-fixture-response' in detail['response']
+        assert 'Proxy-Authorization' not in detail['request']
+        # WebSocket 实时推送：订阅后经代理发一条请求，应收到对应流量事件。
+        ws_cookie='; '.join(f'{c.name}={c.value}' for c in cookies)
+        event=ws_collect(21488,ws_cookie,pid,lambda: curl(cred['http']),lambda e: e.get('url')==target)
+        assert event and event.get('method')=='GET', event
+        api(f'/projects/{pid}/stop',{})
+        assert not next(p for p in api('/projects') if p['id']==pid)['running']
+        api(f'/projects/{pid}/start',{})
+        proc.terminate();proc.wait(timeout=10);launch()
+        assert next(p for p in api('/projects') if p['id']==pid)['running']
+        assert api(f'/projects/{pid}/credentials',{})==cred
+        assert 'titangate-fixture-response' in api(f'/projects/{pid}/flows/{record["id"]}')['response']
+        assert curl(cred['http'])==b'titangate-fixture-response'
+        # HTTPS MITM：下载 CA、开启解密，curl 信任 CA 后经网关访问 HTTPS 目标。
+        ca=json.load(client.open(urllib.request.Request('http://127.0.0.1:21488/api/ca')))
+        assert ca['pem'].startswith('-----BEGIN CERTIFICATE-----') and len(ca['fingerprint'].split(':'))==32, ca
+        (pathlib.Path(directory)/'ca.pem').write_text(ca['pem'])
+        (pathlib.Path(directory)/'fixture-cert.pem').write_text(CERT)
+        (pathlib.Path(directory)/'fixture-key.pem').write_text(KEY)
+        sslctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sslctx.load_cert_chain(str(pathlib.Path(directory)/'fixture-cert.pem'), str(pathlib.Path(directory)/'fixture-key.pem'))
+        tls=http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
+        tls.socket=sslctx.wrap_socket(tls.socket,server_side=True)
+        threading.Thread(target=tls.serve_forever,daemon=True).start()
+        api(f'/projects/{pid}/settings',{'mitm':True})
+        https_target=f'https://127.0.0.1:{tls.server_address[1]}/mitm'
+        r=subprocess.run(['curl','--silent','--show-error','--max-time','5','--noproxy','','--proxy',cred['http'],'--cacert',str(pathlib.Path(directory)/'ca.pem'),https_target],capture_output=True)
+        assert r.returncode==0 and b'SSL' not in r.stderr, r.stderr  # 客户端信任网关 CA；上游自签证书被网关按 502 记录
+        mitm=[]
+        for _ in range(30):
+            mitm=[x for x in api(f'/projects/{pid}/flows') if x['url']==https_target]
+            if mitm and mitm[0]['state']=='completed': break
+            time.sleep(.1)
+        assert mitm and mitm[0]['method']=='GET' and mitm[0]['status']==502 and 'certificate' in mitm[0]['error'], mitm
+        inner=api(f'/projects/{pid}/flows/{mitm[0]["id"]}')
+        assert inner['request'].startswith('GET https://'), inner['request'][:40]  # 解密后的明文请求已捕获
+        assert not [x for x in api(f'/projects/{pid}/flows') if x['method']=='CONNECT' and str(tls.server_address[1]) in x['url']], 'MITM 的 CONNECT 包装行不应出现在列表'
+        api(f'/projects/{pid}/settings',{'mitm':False})
+        # 单端口：SOCKS5 与 HTTP 共用同一端口（首字节嗅探分流）。
+        assert curl(cred['socks'])==b'titangate-fixture-response'
+        tls.shutdown()
+        req=urllib.request.Request('http://127.0.0.1:21488/api/projects',data=b'{}',headers={'Content-Type':'application/json','Origin':'http://evil.invalid'})
+        try:client.open(req);raise AssertionError('foreign origin accepted')
+        except urllib.error.HTTPError as e:assert e.code==403
+        api('/logout',{})
+        try:api('/projects');raise AssertionError('logout failed')
+        except urllib.error.HTTPError as e:assert e.code==401
+        print('PASS: embedded UI, login, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, CSRF and logout')
+    finally:
+        if proc:proc.terminate();proc.wait(timeout=10)
+        server.shutdown()

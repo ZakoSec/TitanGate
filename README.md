@@ -1,0 +1,50 @@
+# TitanGate
+
+Rust + Vue 渗透测试流量代理网关。管理后台默认地址为 `http://127.0.0.1:1488`。
+
+当前开发版支持 SQLite 原生单文件运行、管理员登录、创建代理项目、项目启停、独立账号密码、复制连接信息、HTTP 转发、HTTPS CONNECT 隧道、HTTPS MITM 解密、SOCKS5 TCP 转发和流量详情。项目支持创建后编辑（名称/端口/用户名/密码/解密开关，运行中自动重启监听）与删除（连带清理流量和抓包文件）。代理端口经首字节嗅探同时接受 HTTP(S) 代理与 SOCKS5。管理后台为深色控制台风格（侧栏可折叠）：历史流量支持关键词、方法、状态码、状态筛选与分页，报文查看器带语法高亮，可将请求送入重放器编辑后重新发送，结果写回历史。前端资源内嵌二进制，不依赖 CDN。
+
+## 构建与运行
+
+开发机器需要 Node.js、npm、Rust 和 C 编译工具。先构建页面，再构建后端：
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+cargo build --release --locked
+./target/release/titangate
+```
+
+最终用户只需对应系统架构的 `titangate` 可执行文件，无需 Node.js、Rust、Docker 或独立 SQLite 服务。当前构建工作在 macOS 上验证，其他系统发行验证列入后续任务。发布构建会将 `web/dist` 编译进二进制；修改前端后需重新构建二进制。
+
+首次启动生成 `titangate-data/bootstrap/admin.txt`，从该文件读取管理员账号密码。文件在 Unix 上权限为 0600。密码不会输出到普通日志，请保护整个数据目录。
+
+```sh
+./target/release/titangate --data-dir ./my-data --listen 127.0.0.1:1488
+```
+
+默认代理只监听本机。远程工具接入时显式配置 `--proxy-bind` 和 `--public-host`，并通过可信网络或安全隧道接入。`--listen` 单独控制管理后台，`--public-host` 只决定复制地址。
+
+每个项目占用一个持久端口，同时服务 HTTP/HTTPS 代理与 SOCKS5（首字节嗅探分流），默认从 18080–18099 自动分配，创建时也可自定义端口、用户名与密码。默认可自动分配 20 个项目，自定义端口不受此限。创建后点击启动，复制含认证的代理地址供工具使用。停止会关闭监听和活动连接，应用重启会恢复期望运行的项目。从旧版本升级时，原有项目独立的 SOCKS5 端口不再监听，请改用其 HTTP 端口接入 SOCKS5。
+
+## 当前能力边界
+
+HTTPS 解密默认开启（新项目自动开启，可在项目页头开关）：由网关根证书（首次启动生成于 `keys/`，管理台右上角可下载并查看指纹）动态签发站点证书进行 MITM，解密后的请求与响应按普通流量记录并可重放；解密场景下的 CONNECT 隧道包装行不会进入流量列表，仅展示内层真实请求。客户端需先导入并信任该 CA（macOS 钥匙串 / Windows 证书存储 / Firefox / `curl --cacert`）。网关对上游仍做正常证书校验，自签上游会记为 502 并保留已解密请求；CONNECT 内按 TLS 处理，`--proxytunnel` 之类在 CONNECT 里跑明文 HTTP 的用法在解密模式下不可用，关闭解密后恢复纯隧道（此时 CONNECT 行保留，作为加密流量的唯一记录）。SOCKS5 目前只记录连接信息。HTTP 正文使用文件保存，每个方向最多保留 1 MiB 文本预览，实际转发使用流式处理；二进制保真存储与下载、批量持久缓冲、容量清理仍待完善。历史流量页支持筛选、分页与实时刷新（WebSocket 服务端推送，翻页时固定快照防止行错位，断线自动重连），重放仅支持已完成且完整保存的 HTTP 请求。
+
+PostgreSQL、用户管理、强制首次改密、凭据重置、Docker 服务配置尚待实现。SQLite 仅提供原生单文件方式，不提供 SQLite 容器。
+
+## 验证
+
+```sh
+cargo fmt --check
+cargo check --locked
+python3 tests/smoke.py
+```
+
+集成验证启动本地临时实例和 HTTP 测试服务，使用 21488 管理端口及默认代理端口池，需要这些端口空闲。测试覆盖认证、HTTP、CONNECT、SOCKS5、正文查看、停止重启和数据持久化。
+
+## 方案
+
+- [产品与架构方案](docs/architecture.md)
+- [开发任务与后续规划](docs/roadmap.md)
+- [部署方案](docs/deployment.md)

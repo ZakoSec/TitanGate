@@ -1,0 +1,351 @@
+import {ref, computed, watch, onMounted, onUnmounted} from 'vue';
+import {api} from './api.js';
+import {fmtPacket, mcls, scls, STATE_TXT, copyText, toCurl, fmtTime, fmtDate, hostOf, pathOf, parseCred} from './util.js';
+
+export const FlowView = {
+  props: {project: Object, notify: Function},
+  emits: ['toggle-run', 'set-mitm'],
+  template: `
+<div class="flow-view">
+  <div class="head-card">
+    <div class="page-head">
+      <div class="ph-left">
+        <span class="run-badge" :class="project.running ? 'on' : 'off'">{{project.running ? '运行中' : '已停止'}}</span>
+        <div class="ph-title">
+          <h2>{{project.name}}</h2>
+          <p>{{project.description || '代理项目'}} · 端口 {{project.http_port}}（HTTP / HTTPS / SOCKS5 通用）</p>
+        </div>
+      </div>
+      <div class="ph-actions">
+        <label class="switch" title="解密 HTTPS 需要客户端先导入并信任网关根证书（右上角「CA 证书」）">
+          <input type="checkbox" :checked="project.mitm" @change="$emit('set-mitm', $event.target.checked)">
+          <span class="sw-track"><span class="sw-dot"></span></span>
+          <span class="sw-text">HTTPS 解密</span>
+        </label>
+        <button class="btn" @click="openConn">⛓ 连接配置</button>
+        <button class="btn" :class="project.running ? 'danger' : 'acc'" @click="$emit('toggle-run')">{{project.running ? '■ 停止代理' : '▶ 启动代理'}}</button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div class="tb-left">
+        <div class="search"><span class="s-ico">⌕</span><input v-model="q" placeholder="搜索 URL / 错误信息，回车立即应用" @keyup.enter="apply"></div>
+        <select v-model="fMethod" @change="apply">
+          <option value="">全部方法</option>
+          <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option>
+          <option>DELETE</option><option>HEAD</option><option>OPTIONS</option>
+          <option>CONNECT</option><option>SOCKS5</option>
+        </select>
+        <select v-model="fStatus" @change="apply">
+          <option value="">全部状态码</option>
+          <option value="2xx">2xx 成功</option><option value="3xx">3xx 重定向</option>
+          <option value="4xx">4xx 客户端错误</option><option value="5xx">5xx 服务端错误</option>
+          <option value="200">200</option><option value="301">301</option><option value="302">302</option>
+          <option value="403">403</option><option value="404">404</option><option value="500">500</option>
+        </select>
+        <select v-model="fState" @change="apply">
+          <option value="">全部情况</option>
+          <option value="connecting">连接中</option><option value="active">进行中</option>
+          <option value="completed">已结束</option><option value="interrupted">已中断</option>
+        </select>
+        <button v-if="hasFilter" class="btn sm ghost" @click="clearFilters">✕ 清除筛选</button>
+      </div>
+      <div class="tb-right">
+        <span class="chip">全部 <b>{{stats.total}}</b></span>
+        <span class="chip c-blue">进行中 <b>{{stats.active}}</b></span>
+        <span class="chip c-red">异常 <b>{{stats.errors}}</b></span>
+        <span class="tb-sep"></span>
+        <button class="btn sm" :class="auto ? 'acc-o' : 'ghost'" @click="auto = !auto">{{auto ? '⏸ 暂停捕获' : '▶ 恢复捕获'}}</button>
+        <button class="btn sm ghost" @click="backLatest" title="载入最新数据">⟳ 刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="alertMsg" class="alert err">⚠ {{alertMsg}}<button class="alert-x" @click="alertMsg = ''">✕</button></div>
+
+  <div class="flow-split" :class="{sel: !!detail}">
+    <div class="flow-list">
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr>
+            <th class="c-time">时间</th><th class="c-meth">方法</th><th>URL</th>
+            <th class="c-st">状态</th><th class="c-dur">耗时</th><th class="c-state">情况</th><th class="c-act"></th>
+          </tr></thead>
+          <tbody>
+            <tr v-if="!items.length && !loading"><td colspan="7"><div class="tbl-empty">
+              <div class="te-glyph">◌</div>
+              <p v-if="hasFilter">没有匹配筛选条件的流量</p>
+              <p v-else>暂无流量记录</p>
+              <p class="dim">启动代理并在测试工具中配置代理地址后，请求会实时出现在这里</p>
+            </div></td></tr>
+            <tr v-if="loading && !items.length"><td colspan="7" class="dim tbl-loading">加载中…</td></tr>
+            <tr v-for="f in items" :key="f.id" :class="{on: detail && detail.id === f.id, failed: f.error}" @click="show(f)">
+              <td class="c-time mono" :title="fmtDate(f.created_at)">{{fmtTime(f.created_at)}}</td>
+              <td class="c-meth"><span class="mtag" :class="mcls(f.method)">{{f.method}}</span></td>
+              <td class="c-url mono" :title="f.url"><span class="u-host">{{hostOf(f.url)}}</span><span class="u-path">{{pathOf(f.url)}}</span></td>
+              <td class="c-st"><span class="mono bold" :class="scls(f.status)">{{f.status || '—'}}</span></td>
+              <td class="c-dur mono" :class="{slow: f.duration_ms > 3000}">{{f.duration_ms}} ms</td>
+              <td class="c-state"><span class="sdot" :class="'sd-' + f.state"></span>{{STATE_TXT[f.state] || f.state}}</td>
+              <td class="c-act"><button class="rowbtn" :disabled="!replayable(f)" title="发送到重放器" @click.stop="openReplay(f)">↻</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <span class="pg-info">共 {{total}} 条 · 第 {{page}} / {{pages}} 页</span>
+        <div class="pg-ctl">
+          <select v-model.number="limit" @change="apply" title="每页条数">
+            <option :value="20">20 条/页</option><option :value="50">50 条/页</option>
+            <option :value="100">100 条/页</option><option :value="200">200 条/页</option>
+          </select>
+          <button class="btn sm ghost" :disabled="page <= 1" @click="go(page - 1)">‹ 上一页</button>
+          <span class="pg-cur">{{page}}</span>
+          <button class="btn sm ghost" :disabled="page >= pages" @click="go(page + 1)">下一页 ›</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="detail" class="detail">
+      <div class="d-head">
+        <span class="mtag" :class="mcls(detail.method)">{{detail.method}}</span>
+        <span class="d-url mono" :title="detail.url">{{detail.url}}</span>
+        <span class="mono bold" :class="scls(detail.status)">{{detail.status || '—'}}</span>
+        <span class="d-dur mono">{{detail.duration_ms}} ms</span>
+        <div class="d-actions">
+          <button class="btn sm acc-o" :disabled="!replayable(detail) || detailLoading" @click="openReplay(detail)">↻ 重放</button>
+          <button class="btn sm ghost" @click="copyIt(detail.request, '请求报文已复制')">复制请求</button>
+          <button class="btn sm ghost" @click="copyIt(toCurl(detail.url, detail.request || ''), 'cURL 已复制')">cURL</button>
+          <button class="btn sm ghost" @click="detail = null">✕</button>
+        </div>
+      </div>
+      <div v-if="detail.error" class="d-err mono" :title="detail.error">⚠ {{detail.error}}</div>
+      <div class="d-tabs">
+        <button :class="{on: tab === 'req'}" @click="tab = 'req'">请求报文</button>
+        <button :class="{on: tab === 'res'}" @click="tab = 'res'">响应报文</button>
+        <button :class="{on: tab === 'info'}" @click="tab = 'info'">概览</button>
+        <span v-if="detail.truncated" class="d-trunc">正文已截断，仅保留前 1 MiB</span>
+      </div>
+      <div class="d-body">
+        <pre v-if="tab === 'req'" v-html="fmtPacket(detail.request)"></pre>
+        <pre v-else-if="tab === 'res'" v-html="fmtPacket(detail.response)"></pre>
+        <div v-else class="d-info">
+          <div class="di-row"><span>时间</span><b>{{fmtDate(detail.created_at)}}</b></div>
+          <div class="di-row"><span>方法</span><b>{{detail.method}}</b></div>
+          <div class="di-row"><span>URL</span><b class="mono">{{detail.url}}</b></div>
+          <div class="di-row"><span>状态码</span><b>{{detail.status || '—'}}</b></div>
+          <div class="di-row"><span>耗时</span><b>{{detail.duration_ms}} ms</b></div>
+          <div class="di-row"><span>情况</span><b>{{STATE_TXT[detail.state] || detail.state}}</b></div>
+          <div class="di-row"><span>错误</span><b>{{detail.error || '无'}}</b></div>
+          <div class="di-row"><span>记录 ID</span><b class="mono">{{detail.id}}</b></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="rp.open" class="mask" @click.self="rp.open = false">
+    <div class="modal wide">
+      <div class="m-head"><b>↻ 重放请求</b><span class="dim mono">flow {{rp.sourceId.slice(0, 8)}}</span><button class="btn sm ghost" @click="rp.open = false">✕</button></div>
+      <div class="m-body">
+        <label class="lab">目标 URL</label>
+        <input class="inp mono" v-model="rp.url" spellcheck="false">
+        <label class="lab">请求报文<span class="dim">（可直接编辑，首行为请求行）</span></label>
+        <textarea class="rp-req" v-model="rp.request" spellcheck="false"></textarea>
+        <div v-if="rp.error" class="alert err">⚠ {{rp.error}}</div>
+        <template v-if="rp.result">
+          <div class="rp-resbar">
+            <span class="mono bold" :class="scls(rp.result.status)">HTTP {{rp.result.status}}</span>
+            <span class="mono dim">{{rp.result.duration_ms}} ms</span>
+            <span v-if="rp.result.error" class="err-txt mono">{{rp.result.error}}</span>
+            <span class="ok-tag">✓ 已写入流量历史</span>
+          </div>
+          <pre class="rp-res" v-html="fmtPacket(rp.result.response)"></pre>
+        </template>
+      </div>
+      <div class="m-foot">
+        <span class="dim hint">发送时将自动移除 Host、Content-Length 与逐跳头部</span>
+        <button class="btn ghost" @click="rp.open = false">关闭</button>
+        <button class="btn acc" :disabled="rp.busy" @click="sendReplay">{{rp.busy ? '发送中…' : '发送请求'}}</button>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="conn.open" class="mask" @click.self="conn.open = false">
+    <div class="modal">
+      <div class="m-head"><b>⛓ 代理连接配置</b><span class="dim">{{project.name}}</span><button class="btn sm ghost" @click="conn.open = false">✕</button></div>
+      <div class="m-body">
+        <p v-if="conn.busy" class="dim">读取凭据中…</p>
+        <template v-if="conn.data">
+          <div class="cred-row"><span class="cred-k">HTTP / HTTPS 代理</span><code>{{httpBase}}</code><button class="btn sm ghost" @click="copyIt(conn.data.http, 'HTTP 代理地址已复制')">复制</button></div>
+          <div class="cred-row"><span class="cred-k">SOCKS5 代理</span><code>{{socksBase}}</code><button class="btn sm ghost" @click="copyIt(conn.data.socks, 'SOCKS5 代理地址已复制')">复制</button></div>
+          <div class="cred-row"><span class="cred-k">用户名</span><code>{{credUser}}</code><button class="btn sm ghost" @click="copyIt(credUser, '用户名已复制')">复制</button></div>
+          <div class="cred-row"><span class="cred-k">密码</span><code>{{conn.showPw ? credPass : '••••••••••'}}</code><button class="btn sm ghost" @click="conn.showPw = !conn.showPw">{{conn.showPw ? '隐藏' : '显示'}}</button><button class="btn sm ghost" @click="copyIt(credPass, '密码已复制')">复制</button></div>
+          <div class="note" v-if="project.mitm">HTTPS 解密已开启：请确认客户端已导入并信任根证书（右上角「CA 证书」），内层报文将解密记录。</div>
+          <div class="note" v-else>HTTPS 流量经 CONNECT 隧道端到端加密转发，网关不解密正文；可在上方开启「HTTPS 解密」。</div>
+          <div class="note">两种协议共用同一端口与凭据。curl 可直接使用 <code>-x</code> 加上方完整地址。</div>
+        </template>
+      </div>
+      <div class="m-foot">
+        <button class="btn ghost" @click="conn.open = false">关闭</button>
+        <button v-if="conn.data" class="btn acc" @click="copyIt(conn.data.instructions, '完整连接说明已复制')">复制完整说明</button>
+      </div>
+    </div>
+  </div>
+</div>`,
+  setup(props) {
+    const items = ref([]), total = ref(0), stats = ref({total: 0, active: 0, errors: 0});
+    const page = ref(1), limit = ref(50);
+    const pages = computed(() => Math.max(1, Math.ceil(total.value / limit.value)));
+    const q = ref(''), fMethod = ref(''), fStatus = ref(''), fState = ref('');
+    const auto = ref(true), loading = ref(false), alertMsg = ref('');
+    let snap = null, reqId = 0, debounce = null;
+
+    const detail = ref(null), detailLoading = ref(false), tab = ref('req');
+    const conn = ref({open: false, data: null, showPw: false, busy: false});
+    const rp = ref({open: false, url: '', request: '', busy: false, error: '', result: null, sourceId: ''});
+
+    const hasFilter = computed(() => !!(q.value.trim() || fMethod.value || fStatus.value || fState.value));
+
+    function params() {
+      const p = new URLSearchParams();
+      if (q.value.trim()) p.set('q', q.value.trim());
+      if (fMethod.value) p.set('method', fMethod.value);
+      if (fStatus.value) p.set('status', fStatus.value);
+      if (fState.value) p.set('state', fState.value);
+      p.set('page', page.value);
+      p.set('limit', limit.value);
+      // 翻页时固定快照，避免新流量插入导致行错位；第 1 页不固定以实时跟踪最新。
+      if (snap != null && page.value > 1) p.set('snapshot', snap);
+      return p.toString();
+    }
+    async function load() {
+      const my = ++reqId;
+      loading.value = true;
+      try {
+        const res = await api('/projects/' + props.project.id + '/history?' + params());
+        if (my !== reqId) return;
+        items.value = res.items;
+        total.value = res.total;
+        stats.value = res.stats;
+        snap = res.snapshot;
+        alertMsg.value = '';
+        syncDetail();
+      } catch (e) {
+        if (my === reqId) alertMsg.value = e.message;
+      } finally {
+        if (my === reqId) loading.value = false;
+      }
+    }
+    // 列表刷新后，若选中行的状态/状态码有变化（如进行中→已结束），静默补拉详情。
+    function syncDetail() {
+      if (!detail.value || rp.value.open) return;
+      const row = items.value.find(f => f.id === detail.value.id);
+      if (!row || (row.state === detail.value.state && row.status === detail.value.status)) return;
+      api('/projects/' + props.project.id + '/flows/' + row.id)
+        .then(d => { if (detail.value && detail.value.id === d.id) detail.value = d; })
+        .catch(() => {});
+    }
+    function apply() {
+      clearTimeout(debounce);
+      page.value = 1;
+      snap = null;
+      load();
+    }
+    function go(p) { if (p < 1 || p > pages.value) return; page.value = p; load(); }
+    function backLatest() { snap = null; page.value = 1; load(); }
+    function clearFilters() { q.value = ''; fMethod.value = ''; fStatus.value = ''; fState.value = ''; apply(); }
+
+    watch(q, () => { clearTimeout(debounce); debounce = setTimeout(apply, 350); });
+
+    async function show(f) {
+      detail.value = {...f};
+      tab.value = 'req';
+      detailLoading.value = true;
+      try { detail.value = await api('/projects/' + props.project.id + '/flows/' + f.id); }
+      catch (e) { alertMsg.value = e.message; }
+      finally { detailLoading.value = false; }
+    }
+    function replayable(f) {
+      return f.state === 'completed' && !f.truncated && !['CONNECT', 'SOCKS5'].includes(f.method) && /^https?:\/\//.test(f.url);
+    }
+    async function openReplay(f) {
+      let d = detail.value && detail.value.id === f.id && detail.value.request !== undefined ? detail.value : null;
+      if (!d) {
+        try { d = await api('/projects/' + props.project.id + '/flows/' + f.id); }
+        catch (e) { alertMsg.value = e.message; return; }
+        detail.value = d;
+      }
+      rp.value = {open: true, url: d.url || '', request: d.request || '', busy: false, error: '', result: null, sourceId: d.id};
+    }
+    async function sendReplay() {
+      const r = rp.value;
+      if (!/^https?:\/\/.+/.test(r.url.trim())) { r.error = '目标 URL 需以 http:// 或 https:// 开头'; return; }
+      r.busy = true;
+      r.error = '';
+      r.result = null;
+      try {
+        r.result = await api('/projects/' + props.project.id + '/flows/' + r.sourceId + '/replay', {
+          method: 'POST',
+          body: JSON.stringify({url: r.url.trim(), request: r.request}),
+        });
+        load();
+      } catch (e) { r.error = e.message; }
+      finally { r.busy = false; }
+    }
+    async function openConn() {
+      conn.value.open = true;
+      conn.value.showPw = false;
+      conn.value.busy = true;
+      try { conn.value.data = await api('/projects/' + props.project.id + '/credentials', {method: 'POST'}); }
+      catch (e) { conn.value.open = false; props.notify && props.notify(e.message, 'err'); }
+      finally { conn.value.busy = false; }
+    }
+    const httpC = computed(() => parseCred(conn.value.data && conn.value.data.http));
+    const socksC = computed(() => parseCred(conn.value.data && conn.value.data.socks));
+    function copyIt(text, msg) {
+      copyText(text, () => props.notify && props.notify(msg), () => props.notify && props.notify('浏览器不允许自动复制，请手动选择复制', 'err'));
+    }
+    function onKey(e) { if (e.key === 'Escape') { rp.value.open = false; conn.value.open = false; } }
+    // WebSocket 实时刷新：服务端推送流量事件，前端合并突发后拉取一次；
+    // 断线按指数退避重连，翻页/暂停/后台标签时忽略事件。
+    let ws = null, wsAlive = false, wsRetry = null, wsDelay = 1000, pendingLoad = null;
+    function connectWs() {
+      if (!wsAlive) return;
+      try {
+        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        ws = new WebSocket(proto + '://' + location.host + '/api/projects/' + props.project.id + '/ws');
+      } catch { scheduleReconnect(); return; }
+      ws.onopen = () => { wsDelay = 1000; };
+      ws.onmessage = () => {
+        if (!auto.value || document.hidden || page.value !== 1 || loading.value || pendingLoad) return;
+        pendingLoad = setTimeout(() => { pendingLoad = null; load(); }, 250);
+      };
+      ws.onclose = () => scheduleReconnect();
+      ws.onerror = () => {};
+    }
+    function scheduleReconnect() {
+      if (!wsAlive || wsRetry) return;
+      wsRetry = setTimeout(() => { wsRetry = null; connectWs(); }, wsDelay);
+      wsDelay = Math.min(wsDelay * 2, 15000);
+    }
+    onMounted(() => {
+      load();
+      wsAlive = true;
+      connectWs();
+      window.addEventListener('keydown', onKey);
+    });
+    onUnmounted(() => {
+      wsAlive = false;
+      if (ws) { ws.onclose = null; ws.close(); ws = null; }
+      clearTimeout(wsRetry);
+      clearTimeout(pendingLoad);
+      clearTimeout(debounce);
+      window.removeEventListener('keydown', onKey);
+    });
+    return {
+      items, total, stats, page, pages, limit, q, fMethod, fStatus, fState, auto, loading, alertMsg, hasFilter,
+      detail, detailLoading, tab, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
+      credUser: computed(() => httpC.value.user), credPass: computed(() => httpC.value.pass),
+      load, apply, go, backLatest, clearFilters, show, replayable, openReplay, sendReplay, openConn, copyIt,
+      fmtPacket, mcls, scls, STATE_TXT, toCurl, fmtTime, fmtDate, hostOf, pathOf,
+    };
+  },
+};
