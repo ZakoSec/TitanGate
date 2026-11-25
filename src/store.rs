@@ -342,7 +342,10 @@ async fn add_column(
         Backend::Sqlite => {
             // pragma_table_info 表值函数：只取列名，避免 PRAGMA 首列 cid 的整型解码。
             let rows: Vec<(String,)> = db
-                .fetch_all(&format!("SELECT name FROM pragma_table_info('{table}')"), &[])
+                .fetch_all(
+                    &format!("SELECT name FROM pragma_table_info('{table}')"),
+                    &[],
+                )
                 .await?;
             rows.iter().any(|r| r.0.eq_ignore_ascii_case(column))
         }
