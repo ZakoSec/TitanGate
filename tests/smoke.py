@@ -90,10 +90,14 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api(f'/projects/{custom["id"]}/start',{})
         target0=f'http://127.0.0.1:{server.server_port}/custom'
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
-        # 编辑：运行中改名/换端口/换账密，监听自动重启到新端口
-        api(f'/projects/{custom["id"]}/settings',{'name':'Custom2','port':18223,'username':'smoke_user2','password':'smoke-Pass-10','mitm':False})
+        # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
+        assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
+        try:
+            api('/projects',{'name':'Bad bind','bind':'not-an-ip'}); raise AssertionError('bad bind accepted')
+        except urllib.error.HTTPError as e: assert e.code==400
+        api(f'/projects/{custom["id"]}/settings',{'name':'Custom2','port':18223,'username':'smoke_user2','password':'smoke-Pass-10','mitm':False,'bind':'127.0.0.1'})
         edited=next(p for p in api('/projects') if p['id']==custom['id'])
-        assert edited['name']=='Custom2' and edited['http_port']==18223 and edited['username']=='smoke_user2' and not edited['mitm'], edited
+        assert edited['name']=='Custom2' and edited['http_port']==18223 and edited['username']=='smoke_user2' and not edited['mitm'] and edited['bind']=='127.0.0.1', edited
         c2=api(f'/projects/{custom["id"]}/credentials',{})
         assert ':18223' in c2['http'] and 'smoke_user2:P' not in c2['http'] and 'smoke_user2' in c2['http'], c2
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',c2['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'

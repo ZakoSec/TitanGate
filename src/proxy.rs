@@ -17,7 +17,14 @@ pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
         .bind(id)
         .fetch_one(&a.db)
         .await?;
-    let http = TcpListener::bind((a.bind.as_str(), r.get::<i64, _>("http_port") as u16)).await?;
+    // 项目级监听地址优先（bind_addr），留空跟随全局 --proxy-bind。
+    let bind = r
+        .try_get::<String, _>("bind_addr")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| a.bind.clone());
+    let http = TcpListener::bind((bind.as_str(), r.get::<i64, _>("http_port") as u16)).await?;
     let p = Proxy {
         app: a.clone(),
         project: id.into(),

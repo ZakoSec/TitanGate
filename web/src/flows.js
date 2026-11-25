@@ -13,7 +13,7 @@ export const FlowView = {
         <span class="run-badge" :class="project.running ? 'on' : 'off'">{{project.running ? '运行中' : '已停止'}}</span>
         <div class="ph-title">
           <h2>{{project.name}}</h2>
-          <p>{{project.description || '代理项目'}} · 端口 {{project.http_port}}（HTTP / HTTPS / SOCKS5 通用）</p>
+          <p>{{project.description || '代理项目'}} · {{project.bind || '0.0.0.0'}}:{{project.http_port}} · HTTP / HTTPS / SOCKS5 通用</p>
         </div>
       </div>
       <div class="ph-actions">

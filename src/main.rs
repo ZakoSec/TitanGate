@@ -47,7 +47,7 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, default_value = "127.0.0.1")]
     public_host: String,
-    #[arg(long, default_value = "127.0.0.1")]
+    #[arg(long, default_value = "0.0.0.0")]
     proxy_bind: String,
 }
 #[derive(RustEmbed)]
@@ -205,6 +205,14 @@ async fn main() -> Result<()> {
         .any(|r| r.get::<String, _>("name") == "wrapped")
     {
         sqlx::query("ALTER TABLE flows ADD COLUMN wrapped INTEGER NOT NULL DEFAULT 0")
+            .execute(&db)
+            .await?;
+    }
+    if !pcols
+        .iter()
+        .any(|r| r.get::<String, _>("name") == "bind_addr")
+    {
+        sqlx::query("ALTER TABLE projects ADD COLUMN bind_addr TEXT")
             .execute(&db)
             .await?;
     }
@@ -400,7 +408,7 @@ async fn projects(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
         .fetch_all(&a.db)
         .await?;
     let runs = a.runs.lock().await;
-    Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"name":r.get::<String,_>("name"),"description":r.get::<String,_>("description"),"http_port":r.get::<i64,_>("http_port"),"socks_port":r.get::<i64,_>("http_port"),"username":r.get::<String,_>("username"),"host":a.host,"running":runs.contains_key(&r.get::<String,_>("id")),"mitm":r.get::<i64,_>("mitm")!=0})).collect())))
+    Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.get::<String,_>("id"),"name":r.get::<String,_>("name"),"description":r.get::<String,_>("description"),"http_port":r.get::<i64,_>("http_port"),"socks_port":r.get::<i64,_>("http_port"),"username":r.get::<String,_>("username"),"host":a.host,"running":runs.contains_key(&r.get::<String,_>("id")),"mitm":r.get::<i64,_>("mitm")!=0,"bind":effective_bind(&a,&r.try_get::<String,_>("bind_addr").ok())})).collect())))
 }
 #[derive(Deserialize)]
 struct NewProject {
@@ -413,6 +421,20 @@ struct NewProject {
     username: Option<String>,
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    bind: Option<String>,
+}
+// 监听地址：合法 IP；空串或 None 表示跟随全局 --proxy-bind。
+fn valid_bind(s: &str) -> bool {
+    s.parse::<std::net::IpAddr>().is_ok()
+}
+fn effective_bind(a: &App, stored: &Option<String>) -> String {
+    stored
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| a.bind.clone())
 }
 async fn create(State(a): State<Shared>, h: HeaderMap, Json(p): Json<NewProject>) -> ApiResult {
     let owner = auth(&a, &h).await?;
@@ -488,7 +510,24 @@ async fn create(State(a): State<Shared>, h: HeaderMap, Json(p): Json<NewProject>
         None => secret(),
     };
     let password = encrypt(&a, &plain)?;
-    sqlx::query("INSERT INTO projects(id,owner,name,description,http_port,socks_port,username,password) VALUES(?,?,?,?,?,?,?,?)").bind(&id).bind(owner).bind(&p.name).bind(&p.description).bind(port).bind(port).bind(&username).bind(password).execute(&a.db).await.map_err(|e| {
+    let bind = match &p.bind {
+        Some(b) => {
+            let b = b.trim();
+            if !b.is_empty() && !valid_bind(b) {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "监听地址需为合法 IP（如 0.0.0.0、127.0.0.1）".into(),
+                ));
+            }
+            if b.is_empty() {
+                None
+            } else {
+                Some(b.to_string())
+            }
+        }
+        None => None,
+    };
+    sqlx::query("INSERT INTO projects(id,owner,name,description,http_port,socks_port,username,password,bind_addr) VALUES(?,?,?,?,?,?,?,?,?)").bind(&id).bind(owner).bind(&p.name).bind(&p.description).bind(port).bind(port).bind(&username).bind(password).bind(&bind).execute(&a.db).await.map_err(|e| {
         if e.to_string().to_lowercase().contains("unique") {
             ApiError(StatusCode::CONFLICT, "端口或用户名已被占用".into())
         } else {
@@ -496,7 +535,7 @@ async fn create(State(a): State<Shared>, h: HeaderMap, Json(p): Json<NewProject>
         }
     })?;
     Ok(Json(
-        json!({"id":id,"name":p.name,"description":p.description,"http_port":port,"socks_port":port,"username":username,"host":a.host,"running":false,"mitm":true}),
+        json!({"id":id,"name":p.name,"description":p.description,"http_port":port,"socks_port":port,"username":username,"host":a.host,"running":false,"mitm":true,"bind":effective_bind(&a,&bind)}),
     ))
 }
 async fn used_username_exists(a: &App, username: &str) -> Result<bool, ApiError> {
@@ -543,6 +582,8 @@ struct Settings {
     username: Option<String>,
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    bind: Option<String>,
 }
 fn valid_username(u: &str) -> bool {
     !u.is_empty()
@@ -573,6 +614,7 @@ async fn settings(
     let mut port: i64 = row.get("http_port");
     let mut username: String = row.get("username");
     let mut mitm: bool = row.get::<i64, _>("mitm") != 0;
+    let mut bind: Option<String> = row.try_get("bind_addr").ok();
     let mut password_changed = false;
     if let Some(n) = &s.name {
         if n.trim().is_empty() || n.len() > 300 {
@@ -638,6 +680,20 @@ async fn settings(
             username = u.to_string();
         }
     }
+    if let Some(b) = &s.bind {
+        let b = b.trim();
+        if !b.is_empty() && !valid_bind(b) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "监听地址需为合法 IP（如 0.0.0.0、127.0.0.1）".into(),
+            ));
+        }
+        bind = if b.is_empty() {
+            None
+        } else {
+            Some(b.to_string())
+        };
+    }
     let mut password_cipher: Option<String> = None;
     if let Some(w) = &s.password {
         if !valid_password(w) {
@@ -664,13 +720,14 @@ async fn settings(
             }
         }
     }
-    sqlx::query("UPDATE projects SET name=?,description=?,http_port=?,socks_port=?,username=?,mitm=? WHERE id=?")
+    sqlx::query("UPDATE projects SET name=?,description=?,http_port=?,socks_port=?,username=?,mitm=?,bind_addr=? WHERE id=?")
         .bind(&name)
         .bind(&description)
         .bind(port)
         .bind(port)
         .bind(&username)
         .bind(mitm as i64)
+        .bind(&bind)
         .bind(&id)
         .execute(&a.db)
         .await?;
@@ -687,7 +744,7 @@ async fn settings(
             .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
     }
     Ok(Json(
-        json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":a.host,"running":running,"mitm":mitm}),
+        json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":a.host,"running":running,"mitm":mitm,"bind":effective_bind(&a,&bind)}),
     ))
 }
 // 删除项目：停止监听、清理流量记录与抓包文件。

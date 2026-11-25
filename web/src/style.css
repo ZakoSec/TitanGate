@@ -97,7 +97,7 @@ option { background: var(--panel2); color: var(--txt); }
 .form-sec { margin-top: 16px; border: 1px dashed var(--line2); border-radius: 8px; padding: 12px 14px 14px; }
 .fs-title { font-size: 12px; font-weight: 600; color: var(--txt); display: flex; align-items: baseline; gap: 8px; }
 .fs-title span { font-weight: 400; font-size: 11px; color: var(--dim); }
-.fs-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.fs-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 .fs-grid .lab { margin-top: 12px; }
 .fs-hint { margin: 10px 0 0; font-size: 11px; color: var(--dim); line-height: 1.7; }
 @media (max-width: 640px) { .fs-grid { grid-template-columns: 1fr; } }
