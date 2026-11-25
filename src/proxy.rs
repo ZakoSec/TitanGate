@@ -7,6 +7,8 @@ struct Proxy {
     username: String,
     password: String,
     mitm: bool,
+    // 连接级请求头原文队列：由 rawhead::RawCapture 在 hyper 解析前写入。
+    heads: rawhead::HeadQueue,
 }
 pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
     let mut runs = a.runs.lock().await;
@@ -31,6 +33,7 @@ pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
         username: r.username,
         password: decrypt(&a, &r.password)?,
         mitm: r.mitm != 0,
+        heads: rawhead::new_queue(),
     };
     a.db.execute("UPDATE projects SET desired=1 WHERE id=?", &[Val::s(id)])
         .await?;
@@ -39,7 +42,7 @@ pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             // 单端口多协议：peek 首字节判断 SOCKS5(0x05)，其余按 HTTP 代理（含 CONNECT）处理。
-            tokio::select! {r=http.accept()=>{match r{Ok((socket,_))=>{let p=p1.clone();tasks.spawn(async move{let mut first=[0u8;1];if let Ok(_)=socket.peek(&mut first).await{if first[0]==5{if let Err(e)=socks_connection(p,socket).await{eprintln!("SOCKS connection: {e}");}}else{let service=hyper_service(p);let io=hyper_util::rt::TokioIo::new(socket);let service=hyper_util::service::TowerToHyperService::new(service);let _=hyper::server::conn::http1::Builder::new().serve_connection(io,service).with_upgrades().await;}}});},Err(_)=>break}},_=tasks.join_next(),if !tasks.is_empty()=>{}}
+            tokio::select! {r=http.accept()=>{match r{Ok((socket,_))=>{let p=p1.clone();tasks.spawn(async move{let mut first=[0u8;1];if let Ok(_)=socket.peek(&mut first).await{if first[0]==5{if let Err(e)=socks_connection(p,socket).await{eprintln!("SOCKS connection: {e}");}}else{let pc=Proxy{heads:rawhead::new_queue(),..p.clone()};let service=hyper_service(pc.clone());let io=hyper_util::rt::TokioIo::new(rawhead::RawCapture::new(socket,pc.heads.clone()));let service=hyper_util::service::TowerToHyperService::new(service);let _=hyper::server::conn::http1::Builder::new().serve_connection(io,service).with_upgrades().await;}}});},Err(_)=>break}},_=tasks.join_next(),if !tasks.is_empty()=>{}}
         }
     });
     runs.insert(id.into(), vec![t1]);
@@ -79,9 +82,15 @@ async fn save_record(
         )
         .await?;
         tokio::fs::rename(path.with_extension("tmp"), &path).await?;
+        // 检索元数据仅在完成态派生：中间态先落空串，完成时随 upsert 覆盖。
+        let (title, search_head, search_body) = if state == "completed" {
+            derive_meta(&request, &response)
+        } else {
+            (String::new(), String::new(), String::new())
+        };
         p.app.db.execute(
-            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state",
-            &[Val::s(id), Val::s(&p.project), Val::i(now()), Val::s(method), Val::s(url), Val::i(status as i64), Val::i(elapsed as i64), Val::s(error), Val::i(truncated as i64), Val::s(state), Val::i(wrapped as i64)],
+            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body",
+            &[Val::s(id), Val::s(&p.project), Val::i(now()), Val::s(method), Val::s(url), Val::i(status as i64), Val::i(elapsed as i64), Val::s(error), Val::i(truncated as i64), Val::s(state), Val::i(wrapped as i64), Val::s(title), Val::s(search_head), Val::s(search_body)],
         ).await?;
         Ok(())
     }
@@ -94,6 +103,63 @@ async fn save_record(
         p.project.clone(),
         json!({"id":id,"created_at":now(),"method":method,"url":url,"status":status,"duration_ms":elapsed as i64,"error":error,"truncated":truncated,"state":state}),
     ));
+}
+// —— 检索元数据派生：报文文本为 "…\n{头}\n\n{正文}" —— //
+fn split_sections(packet: &str) -> (&str, &str) {
+    packet.split_once("\n\n").unwrap_or((packet, ""))
+}
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+fn decode_entities(s: &str) -> String {
+    [
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&nbsp;", " "),
+    ]
+    .iter()
+    .fold(s.to_string(), |acc, (a, b)| acc.replace(a, b))
+}
+// ASCII 大小写不敏感查找；位置在原文与检索副本间一一对应，避免 to_lowercase 变长偏移。
+fn find_ci(hay: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > hay.len() {
+        return None;
+    }
+    hay.as_bytes()
+        .windows(n.len())
+        .position(|w| w.eq_ignore_ascii_case(n))
+}
+// 页面标题：取响应正文首个 <title>…</title>，去内嵌标签与空白，限 200 字符。
+fn extract_title(body: &str) -> String {
+    let hay: String = body.chars().take(8192).collect();
+    let Some(start) = find_ci(&hay, "<title") else {
+        return String::new();
+    };
+    let Some(gt) = find_ci(&hay[start..], ">").map(|i| i + start + 1) else {
+        return String::new();
+    };
+    let end = find_ci(&hay[gt..], "</title>")
+        .map(|i| i + gt)
+        .unwrap_or_else(|| gt + hay.len().saturating_sub(gt).min(200));
+    let raw: String = hay[gt..end.min(hay.len())]
+        .chars()
+        .filter(|&c| c != '<')
+        .collect();
+    let title = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(&decode_entities(&title), 200)
+}
+pub(super) fn derive_meta(request: &str, response: &str) -> (String, String, String) {
+    let (req_head, req_body) = split_sections(request);
+    let (resp_head, resp_body) = split_sections(response);
+    let title = extract_title(resp_body);
+    let head = format!("{}\n{}", clip(req_head, 4096), clip(resp_head, 4096)).to_lowercase();
+    let body = format!("{}\n{}", clip(req_body, 8192), clip(resp_body, 8192)).to_lowercase();
+    (title, head, body)
 }
 pub(super) fn hop(name: &str) -> bool {
     matches!(
@@ -120,6 +186,14 @@ async fn proxy_http(State(p): State<Proxy>, req: axum::extract::Request) -> Resp
     let method = req.method().to_string();
     let target = req.uri().to_string();
     let record_id = uuid::Uuid::new_v4().to_string();
+    // 请求头原文：连接层捕获的原始字节（保持大小写），缺失时退回解析后的规范化拼接。
+    let head_text = match rawhead::take(&p.heads) {
+        Some(raw) => render_head(&raw),
+        None => format!(
+            "{method} {target} HTTP/1.1\n{}",
+            safe_headers(req.headers())
+        ),
+    };
     save_record(
         &p,
         &record_id,
@@ -129,7 +203,7 @@ async fn proxy_http(State(p): State<Proxy>, req: axum::extract::Request) -> Resp
         0,
         0,
         "",
-        safe_headers(req.headers()),
+        head_text.clone(),
         "正在建立上游连接".into(),
         false,
         method == "CONNECT" && p.mitm,
@@ -138,7 +212,18 @@ async fn proxy_http(State(p): State<Proxy>, req: axum::extract::Request) -> Resp
     if method == "CONNECT" {
         return connect(p, req, record_id, target, began).await;
     }
-    forward_http(p, req, record_id, target, began).await
+    forward_http(p, req, record_id, target, began, head_text).await
+}
+// 展示用请求头原文：剔除代理认证头，统一换行（lines() 兼容 \r\n）。
+fn render_head(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| {
+            !l.trim()
+                .to_ascii_lowercase()
+                .starts_with("proxy-authorization:")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 // CONNECT 隧道：项目开启 MITM 时解密，否则原样转发。
 async fn connect(
@@ -320,8 +405,12 @@ async fn mitm_connect(
         )
         .await;
         let service = hyper_util::service::TowerToHyperService::new(mitm_router(p.clone()));
+        // 解密后的明文流同样捕获请求头原文（与外层连接共享队列，FIFO 对应请求顺序）。
         let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(hyper_util::rt::TokioIo::new(tls), service)
+            .serve_connection(
+                hyper_util::rt::TokioIo::new(rawhead::RawCapture::new(tls, p.heads.clone())),
+                service,
+            )
             .with_upgrades()
             .await;
         save_record(
@@ -374,6 +463,14 @@ async fn mitm_http(State(p): State<Proxy>, req: axum::extract::Request) -> Respo
     let began = Instant::now();
     let method = req.method().to_string();
     let record_id = uuid::Uuid::new_v4().to_string();
+    // 内层请求同样取解密流上的请求头原文。
+    let head_text = match rawhead::take(&p.heads) {
+        Some(raw) => render_head(&raw),
+        None => format!(
+            "{method} {target} HTTP/1.1\n{}",
+            safe_headers(req.headers())
+        ),
+    };
     save_record(
         &p,
         &record_id,
@@ -383,21 +480,23 @@ async fn mitm_http(State(p): State<Proxy>, req: axum::extract::Request) -> Respo
         0,
         0,
         "",
-        safe_headers(req.headers()),
+        head_text.clone(),
         "正在建立上游连接".into(),
         false,
         false,
     )
     .await;
-    forward_http(p, req, record_id, target, began).await
+    forward_http(p, req, record_id, target, began, head_text).await
 }
 // 公共转发内核：明文 HTTP 代理与 MITM 内层共用，负责上游转发、流式回传与捕获。
+#[allow(clippy::too_many_arguments)]
 async fn forward_http(
     p: Proxy,
     req: axum::extract::Request,
     record_id: String,
     target: String,
     began: Instant,
+    head_text: String,
 ) -> Response {
     let method = req.method().to_string();
     let parsed = match url::Url::parse(&target) {
@@ -452,8 +551,7 @@ async fn forward_http(
                     }
                 }
                 let request = format!(
-                    "{method} {target} HTTP/1.1\n{}\n\n{}",
-                    safe_headers(&headers),
+                    "{head_text}\n\n{}",
                     String::from_utf8_lossy(&request_prefix.lock().await)
                 );
                 let response = format!(
@@ -493,8 +591,7 @@ async fn forward_http(
             let message = format!("{:#}", anyhow::Error::new(e));
             // 上游失败也保留已收到的请求（MITM 场景下这是解密后的明文）。
             let request = format!(
-                "{method} {target} HTTP/1.1\n{}\n\n{}",
-                safe_headers(&headers),
+                "{head_text}\n\n{}",
                 String::from_utf8_lossy(&request_prefix.lock().await)
             );
             save_record(

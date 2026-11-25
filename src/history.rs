@@ -17,6 +17,271 @@ pub(super) struct Filter {
     page: Option<i64>,
     limit: Option<i64>,
 }
+// —— 多维搜索：u"url" t"标题" h"请求/响应头" b"正文" m"方法" s"状态码"，支持 && || ! 与括号，
+// 裸词（可带引号）为全字段检索；相邻条件间默认 AND。语法参照 yakit 的搜索习惯。
+#[derive(Debug)]
+enum QTerm {
+    Any(String),
+    Url(String),
+    Title(String),
+    Head(String),
+    Body(String),
+    Method(String),
+    Status(String),
+}
+#[derive(Debug)]
+enum QExpr {
+    And(Vec<QExpr>),
+    Or(Vec<QExpr>),
+    Not(Box<QExpr>),
+    Term(QTerm),
+}
+fn tokenize(q: &str) -> Vec<String> {
+    let b: Vec<char> = q.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    let quoted = |b: &[char], start: usize| -> (String, usize) {
+        let mut j = start;
+        while j < b.len() && b[j] != '"' {
+            j += 1;
+        }
+        (
+            b[start..j].iter().collect::<String>(),
+            if j < b.len() { j + 1 } else { j },
+        )
+    };
+    while i < b.len() {
+        match b[i] {
+            ' ' | '\t' => i += 1,
+            '(' | ')' | '!' => {
+                out.push(b[i].to_string());
+                i += 1;
+            }
+            '&' if i + 1 < b.len() && b[i + 1] == '&' => {
+                out.push("&&".into());
+                i += 2;
+            }
+            '|' if i + 1 < b.len() && b[i + 1] == '|' => {
+                out.push("||".into());
+                i += 2;
+            }
+            c if matches!(c.to_ascii_lowercase(), 'u' | 't' | 'h' | 'b' | 'm' | 's')
+                && i + 1 < b.len()
+                && (b[i + 1] == '"' || b[i + 1] == ':') =>
+            {
+                let kind = c.to_ascii_lowercase();
+                if b[i + 1] == '"' {
+                    let (v, next) = quoted(&b, i + 2);
+                    out.push(format!("{kind}:\"{v}\""));
+                    i = next;
+                } else {
+                    let mut j = i + 2;
+                    while j < b.len() && !matches!(b[j], ' ' | '\t' | '(' | ')') {
+                        j += 1;
+                    }
+                    out.push(format!("{kind}:{}", b[i + 2..j].iter().collect::<String>()));
+                    i = j;
+                }
+            }
+            '"' => {
+                let (v, next) = quoted(&b, i + 1);
+                out.push(format!("\"{v}\""));
+                i = next;
+            }
+            _ => {
+                let mut j = i;
+                while j < b.len()
+                    && !matches!(b[j], ' ' | '\t' | '(' | ')' | '!')
+                    && !(b[j] == '&' && j + 1 < b.len() && b[j + 1] == '&')
+                    && !(b[j] == '|' && j + 1 < b.len() && b[j + 1] == '|')
+                {
+                    j += 1;
+                }
+                if j == i {
+                    j += 1;
+                }
+                out.push(b[i..j].iter().collect::<String>());
+                i = j;
+            }
+        }
+    }
+    out
+}
+struct QParser {
+    toks: Vec<String>,
+    pos: usize,
+}
+impl QParser {
+    fn peek(&self) -> Option<&str> {
+        self.toks.get(self.pos).map(String::as_str)
+    }
+    fn parse(mut self) -> Option<QExpr> {
+        let e = self.parse_or()?;
+        if self.pos != self.toks.len() {
+            return None;
+        }
+        Some(e)
+    }
+    fn parse_or(&mut self) -> Option<QExpr> {
+        let mut v = vec![self.parse_and()?];
+        while self.peek() == Some("||") {
+            self.pos += 1;
+            v.push(self.parse_and()?);
+        }
+        Some(if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            QExpr::Or(v)
+        })
+    }
+    fn parse_and(&mut self) -> Option<QExpr> {
+        let mut v = vec![self.parse_unary()?];
+        loop {
+            match self.peek() {
+                Some("&&") => {
+                    self.pos += 1;
+                    v.push(self.parse_unary()?);
+                }
+                Some(t) if t != "||" && t != ")" => v.push(self.parse_unary()?),
+                _ => break,
+            }
+        }
+        Some(if v.len() == 1 {
+            v.pop().unwrap()
+        } else {
+            QExpr::And(v)
+        })
+    }
+    fn parse_unary(&mut self) -> Option<QExpr> {
+        match self.peek() {
+            Some("!") => {
+                self.pos += 1;
+                Some(QExpr::Not(Box::new(self.parse_unary()?)))
+            }
+            Some("(") => {
+                self.pos += 1;
+                let e = self.parse_or()?;
+                if self.peek() != Some(")") {
+                    return None;
+                }
+                self.pos += 1;
+                Some(e)
+            }
+            Some(_) => self.parse_term().map(QExpr::Term),
+            None => None,
+        }
+    }
+    fn parse_term(&mut self) -> Option<QTerm> {
+        let t = self.toks.get(self.pos)?.clone();
+        self.pos += 1;
+        if t.len() > 2 && t.as_bytes()[1] == b':' {
+            let kind = t.chars().next()?.to_ascii_lowercase();
+            let value = t[2..].trim_matches('"').to_string();
+            if value.is_empty() {
+                return None;
+            }
+            return Some(match kind {
+                'u' => QTerm::Url(value),
+                't' => QTerm::Title(value),
+                'h' => QTerm::Head(value),
+                'b' => QTerm::Body(value),
+                'm' => QTerm::Method(value),
+                _ => QTerm::Status(value),
+            });
+        }
+        if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+            return Some(QTerm::Any(t[1..t.len() - 1].to_string()));
+        }
+        Some(QTerm::Any(t))
+    }
+}
+// 条件片段：字段值以 lower() 传入或本身已小写入库；instr/strpos 按后端选择。
+fn push_contains(
+    field: &str,
+    needle: &str,
+    sql: &mut String,
+    args: &mut Vec<Val>,
+    backend: Backend,
+) {
+    match backend {
+        Backend::Sqlite => sql.push_str(&format!("(instr({field},lower(?))>0)")),
+        Backend::Postgres => sql.push_str(&format!("(strpos({field},lower(?))>0)")),
+    }
+    args.push(Val::s(needle));
+}
+fn render_term(t: &QTerm, sql: &mut String, args: &mut Vec<Val>, backend: Backend) {
+    match t {
+        QTerm::Url(v) => push_contains("lower(url)", v, sql, args, backend),
+        QTerm::Title(v) => push_contains("lower(title)", v, sql, args, backend),
+        QTerm::Head(v) => push_contains("search_head", v, sql, args, backend),
+        QTerm::Body(v) => push_contains("search_body", v, sql, args, backend),
+        QTerm::Method(v) => push_contains("lower(method)", v, sql, args, backend),
+        QTerm::Status(v) => {
+            if let Some(class) = v
+                .strip_suffix("xx")
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|n| (1..=5).contains(n))
+            {
+                sql.push_str("(status>=? AND status<?)");
+                args.push(Val::i(class * 100));
+                args.push(Val::i((class + 1) * 100));
+            } else if let Ok(n) = v.parse::<i64>() {
+                sql.push_str("(status=?)");
+                args.push(Val::i(n));
+            } else {
+                // CAST 在两种后端语法一致
+                push_contains("CAST(status AS TEXT)", v, sql, args, backend);
+            }
+        }
+        QTerm::Any(v) => {
+            let fields = [
+                "lower(url)",
+                "lower(title)",
+                "search_head",
+                "search_body",
+                "lower(error)",
+            ];
+            sql.push('(');
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" OR ");
+                }
+                push_contains(f, v, sql, args, backend);
+            }
+            sql.push(')');
+        }
+    }
+}
+fn render_expr(e: &QExpr, sql: &mut String, args: &mut Vec<Val>, backend: Backend) {
+    match e {
+        QExpr::And(v) => {
+            sql.push('(');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" AND ");
+                }
+                render_expr(x, sql, args, backend);
+            }
+            sql.push(')');
+        }
+        QExpr::Or(v) => {
+            sql.push('(');
+            for (i, x) in v.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" OR ");
+                }
+                render_expr(x, sql, args, backend);
+            }
+            sql.push(')');
+        }
+        QExpr::Not(x) => {
+            sql.push_str("(NOT ");
+            render_expr(x, sql, args, backend);
+            sql.push(')');
+        }
+        QExpr::Term(t) => render_term(t, sql, args, backend),
+    }
+}
 // 拼接过滤条件：SQL 与参数按相同顺序推进；游标列按后端取 rowid（SQLite）或 seq（PostgreSQL）。
 fn push_filters(
     sql: &mut String,
@@ -32,18 +297,24 @@ fn push_filters(
     args.push(Val::s(id));
     args.push(Val::i(snapshot));
     if !f.q.trim().is_empty() {
-        let needle = f.q.trim();
-        let search = match backend {
-            Backend::Sqlite => {
-                " AND (instr(lower(url),lower(?))>0 OR instr(lower(error),lower(?))>0)"
-            }
-            Backend::Postgres => {
-                " AND (strpos(lower(url),lower(?))>0 OR strpos(lower(error),lower(?))>0)"
-            }
+        let parser = QParser {
+            toks: tokenize(&f.q),
+            pos: 0,
         };
-        sql.push_str(search);
-        args.push(Val::s(needle));
-        args.push(Val::s(needle));
+        match parser.parse() {
+            Some(expr) => {
+                sql.push_str(" AND ");
+                render_expr(&expr, sql, args, backend);
+            }
+            // 语法不可解析（如孤立右括号）时退回旧的 URL+错误检索，保证不出错。
+            None => {
+                sql.push_str(" AND (");
+                push_contains("lower(url)", f.q.trim(), sql, args, backend);
+                sql.push_str(" OR ");
+                push_contains("lower(error)", f.q.trim(), sql, args, backend);
+                sql.push(')');
+            }
+        }
     }
     if !f.method.is_empty() {
         sql.push_str(" AND method=?");
@@ -290,6 +561,7 @@ pub(super) async fn replay(
         proxy::safe_headers(&headers),
         body
     );
+    let (title, search_head, search_body) = proxy::derive_meta(&request, &response);
     let flow = uuid::Uuid::new_v4().to_string();
     let path = a.dir.join("captures").join(format!("{flow}.json"));
     tokio::fs::write(
@@ -300,8 +572,8 @@ pub(super) async fn replay(
     .await
     .map_err(anyhow::Error::from)?;
     a.db.execute(
-        "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state) VALUES(?,?,?,?,?,?,?,?,?,'completed')",
-        &[Val::s(&flow), Val::s(&id), Val::i(now()), Val::s(verb.as_str()), Val::s(url.as_str()), Val::i(status as i64), Val::i(began.elapsed().as_millis() as i64), Val::s(&error), Val::i(truncated as i64)],
+        "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,title,search_head,search_body) VALUES(?,?,?,?,?,?,?,?,?,'completed',?,?,?)",
+        &[Val::s(&flow), Val::s(&id), Val::i(now()), Val::s(verb.as_str()), Val::s(url.as_str()), Val::i(status as i64), Val::i(began.elapsed().as_millis() as i64), Val::s(&error), Val::i(truncated as i64), Val::s(title), Val::s(search_head), Val::s(search_body)],
     )
     .await?;
     let _ = a.hub.send((

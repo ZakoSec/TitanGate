@@ -229,6 +229,7 @@ pub(super) struct FlowRow {
     pub(super) created_at: i64,
     pub(super) method: String,
     pub(super) url: String,
+    pub(super) title: String,
     pub(super) status: i64,
     pub(super) duration_ms: i64,
     pub(super) error: String,
@@ -247,6 +248,7 @@ dual_row!(FlowRow {
     created_at: i64,
     method: String,
     url: String,
+    title: String,
     status: i64,
     duration_ms: i64,
     error: String,
@@ -259,7 +261,7 @@ dual_row!(ReplayRow {
 });
 
 pub(super) fn flow_json(r: &FlowRow) -> Value {
-    json!({"state":r.state,"id":r.id,"created_at":r.created_at,"method":r.method,"url":r.url,"status":r.status,"duration_ms":r.duration_ms,"error":r.error,"truncated":r.truncated!=0})
+    json!({"state":r.state,"id":r.id,"created_at":r.created_at,"method":r.method,"url":r.url,"title":r.title,"status":r.status,"duration_ms":r.duration_ms,"error":r.error,"truncated":r.truncated!=0})
 }
 
 // 数据库选择：postgres:// 走 PostgreSQL；sqlite: 走连接串；其余按 SQLite 文件路径；
@@ -317,7 +319,13 @@ const PG_BASELINE: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS flows_project_time ON flows(project,created_at DESC,id DESC)",
     "CREATE INDEX IF NOT EXISTS flows_project_cursor ON flows(project,created_at DESC,seq DESC)",
 ];
-const MIGRATIONS: &[(i64, &[&str], &[&str])] = &[(1, SQLITE_BASELINE, PG_BASELINE)];
+/// 版本 2：标题列与多维检索 blob（请求/响应头、请求/响应正文的小写前缀）。
+const V2: &[&str] = &[
+    "ALTER TABLE flows ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE flows ADD COLUMN search_head TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE flows ADD COLUMN search_body TEXT NOT NULL DEFAULT ''",
+];
+const MIGRATIONS: &[(i64, &[&str], &[&str])] = &[(1, SQLITE_BASELINE, PG_BASELINE), (2, V2, V2)];
 
 pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
     db.execute(

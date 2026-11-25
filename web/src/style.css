@@ -274,6 +274,7 @@ option { background: var(--panel2); color: var(--txt); }
 .c-url { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
 .u-host { color: var(--txt); font-weight: 600; }
 .u-path { color: var(--txt2); }
+.c-title { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--txt2); }
 .c-st { width: 56px; }
 .c-dur { width: 78px; color: var(--txt2); }
 .c-dur.slow { color: var(--orange); }

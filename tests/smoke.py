@@ -49,8 +49,11 @@ def ws_collect(port, cookie, pid, trigger, match, timeout=6):
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         assert 'Proxy-Authorization' not in self.headers
-        content = b'titangate-fixture-response'
-        self.send_response(200); self.send_header('Content-Length', str(len(content))); self.end_headers(); self.wfile.write(content)
+        if self.path == '/html':
+            content = b'<html><head><title>Smoke Title</title></head><body>hello html body keyword</body></html>'
+        else:
+            content = b'titangate-fixture-response'
+        self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8' if self.path == '/html' else 'text/plain'); self.send_header('Content-Length', str(len(content))); self.end_headers(); self.wfile.write(content)
     def log_message(self,*args): pass
 server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
 threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -94,6 +97,31 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api(f'/projects/{custom["id"]}/start',{})
         target0=f'http://127.0.0.1:{server.server_port}/custom'
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
+        # 页面标题、报文头原始大小写与多维搜索（u/t/h/b/m/s，&& || !）
+        subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],f'http://127.0.0.1:{server.server_port}/html'],capture_output=True,check=True)
+        time.sleep(.3)
+        cflows=api(f'/projects/{custom["id"]}/flows')
+        titled=next(f for f in cflows if f['url'].endswith('/html'))
+        assert titled['title']=='Smoke Title', titled
+        assert next(f for f in cflows if f['url'].endswith('/custom'))['title']==''
+        detail=api(f'/projects/{custom["id"]}/flows/{titled["id"]}')
+        assert 'User-Agent: curl' in detail['request'], detail['request'][:200]
+        assert 'Proxy-Authorization' not in detail['request'], 'proxy credentials leaked into request view'
+        import urllib.parse
+        def search(expr): return api(f'/projects/{custom["id"]}/history?q='+urllib.parse.quote(expr,safe=''))['total']
+        assert search('u"/html"')==1, search('u"/html"')
+        assert search('t"smoke title"')==1
+        assert search('b"hello html body"')==1
+        assert search('h"basehttp"')==2
+        assert search('h"text/html"')==1
+        assert search('h"text/plain"')==1
+        assert search('m"GET"')==2
+        assert search('s"200"')==2
+        assert search('s"2xx"')==2
+        assert search('u"/html" && s"404"')==0
+        assert search('u"/custom" && !b"keyword"')==1
+        assert search('fixture')==1
+        assert search('no-such-word-xyz')==0
         # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
         assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
         try:
@@ -176,7 +204,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             time.sleep(.1)
         assert mitm and mitm[0]['method']=='GET' and mitm[0]['status']==502 and 'certificate' in mitm[0]['error'], mitm
         inner=api(f'/projects/{pid}/flows/{mitm[0]["id"]}')
-        assert inner['request'].startswith('GET https://'), inner['request'][:40]  # 解密后的明文请求已捕获
+        assert inner['request'].startswith('GET /mitm HTTP/1.1'), inner['request'][:40]  # 解密后的明文请求已捕获（原始 origin-form，与抓包工具一致）
         assert not [x for x in api(f'/projects/{pid}/flows') if x['method']=='CONNECT' and str(tls.server_address[1]) in x['url']], 'MITM 的 CONNECT 包装行不应出现在列表'
         api(f'/projects/{pid}/settings',{'mitm':False})
         # 单端口：SOCKS5 与 HTTP 共用同一端口（首字节嗅探分流）。
@@ -188,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api('/logout',{})
         try:api('/projects');raise AssertionError('logout failed')
         except urllib.error.HTTPError as e:assert e.code==401
-        print('PASS: embedded UI, login, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, CSRF and logout')
+        print('PASS: embedded UI, login, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, page title, multi-dim search (u/t/h/b/m/s + && || !), HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, CSRF and logout')
     finally:
         if proc:proc.terminate();proc.wait(timeout=10)
         server.shutdown()

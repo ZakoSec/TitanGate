@@ -1,6 +1,7 @@
 mod history;
 mod mitm;
 mod proxy;
+mod rawhead;
 mod store;
 use anyhow::{Context, Result};
 use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
