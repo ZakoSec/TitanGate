@@ -340,16 +340,22 @@ export const FlowView = {
       // 切回标签页时补拉，避免后台期间错过的推送造成「看起来没刷新」。
       if (!document.hidden && wantLive()) scheduleLoad();
     }
+    // 兜底轮询：WebSocket 未连接（被环境拦截等）时退回 2 秒轮询，保证仍然实时。
+    let pollTimer = null;
     onMounted(() => {
       load();
       wsAlive = true;
       connectWs();
+      pollTimer = setInterval(() => {
+        if (!live.value && wantLive() && !loading.value && !pendingLoad) scheduleLoad();
+      }, 2000);
       window.addEventListener('keydown', onKey);
       document.addEventListener('visibilitychange', onVisibility);
     });
     onUnmounted(() => {
       wsAlive = false;
       if (ws) { ws.onclose = null; ws.close(); ws = null; }
+      clearInterval(pollTimer);
       clearTimeout(wsRetry);
       clearTimeout(pendingLoad);
       clearTimeout(debounce);
