@@ -153,13 +153,13 @@ option { background: var(--panel2); color: var(--txt); }
 .brand .logo { color: var(--acc); font-size: 20px; }
 .brand b { font-size: 16px; letter-spacing: .5px; }
 .tagline { color: var(--mut); font-size: 12px; }
-/* 顶栏用户区：CA 按钮 / 用户名 / 退出 与页头操作区同为 32px 统一控件 */
+/* 顶栏用户区：CA 按钮 / 用户名 / 退出 与页头操作区同为 28px 统一控件 */
 .tb-user { display: flex; align-items: center; gap: 8px; }
-.tb-user .btn { height: 32px; padding: 0 14px; }
+.tb-user .btn { height: 28px; padding: 0 10px; font-size: 12px; }
 .uchip {
-  height: 32px; display: inline-flex; align-items: center; padding: 0 14px;
+  height: 28px; display: inline-flex; align-items: center; padding: 0 10px;
   border-radius: 6px; background: var(--panel2); border: 1px solid var(--line2);
-  color: var(--txt2); font-size: 13px;
+  color: var(--txt2); font-size: 12px;
 }
 
 /* ---------- 布局 ---------- */
@@ -220,15 +220,15 @@ option { background: var(--panel2); color: var(--txt); }
 .run-badge.on { color: var(--acc); border-color: rgba(82, 196, 26, .4); background: var(--accbg); }
 .run-badge.off { color: var(--mut); border-color: var(--line2); background: var(--panel2); }
 .ph-actions { display: flex; align-items: center; gap: 8px; }
-/* 页头操作区：按钮与开关统一为 32px 高的胶囊样式 */
-.ph-actions .btn { height: 32px; padding: 0 14px; }
+/* 页头操作区：按钮与开关统一为 28px 紧凑胶囊 */
+.ph-actions .btn { height: 28px; padding: 0 10px; font-size: 12px; }
 .ph-actions .switch {
-  height: 32px; padding: 0 12px; border: 1px solid var(--line2); border-radius: 6px;
+  height: 28px; padding: 0 10px; border: 1px solid var(--line2); border-radius: 6px;
   background: var(--panel2); transition: border-color .2s, background .2s;
 }
 .ph-actions .switch:hover { border-color: #454a58; background: var(--panel3); }
 .ph-actions .switch.on { border-color: rgba(82, 196, 26, .45); background: var(--accbg); }
-.ph-actions .sw-text { font-size: 13px; color: var(--txt); }
+.ph-actions .sw-text { font-size: 12px; color: var(--txt); }
 
 /* 工具栏：紧贴标题行下方（同一卡片内），左右两组独立换行，控件统一高度 */
 .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid var(--line); }
@@ -368,10 +368,10 @@ tr:hover .rowbtn { opacity: 1; }
 /* ---------- 开关 ---------- */
 .switch { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
 .switch input { display: none; }
-.sw-track { width: 34px; height: 18px; border-radius: 999px; background: var(--panel3); border: 1px solid var(--line2); position: relative; transition: background .2s, border-color .2s; flex-shrink: 0; }
-.sw-dot { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--mut); transition: left .2s, background .2s; }
+.sw-track { width: 32px; height: 16px; border-radius: 999px; background: var(--panel3); border: 1px solid var(--line2); position: relative; transition: background .2s, border-color .2s; flex-shrink: 0; }
+.sw-dot { position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--mut); transition: left .2s, background .2s; }
 .switch input:checked + .sw-track { background: var(--accbg); border-color: var(--acc); }
-.switch input:checked + .sw-track .sw-dot { left: 18px; background: var(--acc); }
+.switch input:checked + .sw-track .sw-dot { left: 16px; background: var(--acc); }
 .sw-text { font-size: 12px; color: var(--txt2); white-space: nowrap; }
 
 /* ---------- CA 证书弹窗 ---------- */
