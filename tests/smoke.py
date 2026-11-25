@@ -249,6 +249,12 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                 except OSError: return False
                 finally: s.close()
             assert port_open(project['http_port']), '前置：项目代理应在监听'
+            # 路径穿越防护：数据目录外（../ 与绝对路径）一律拒绝
+            for bad in ['../outside.sqlite','/tmp/titangate-escaped.sqlite']:
+                try:
+                    api('/system/database',{'kind':'sqlite','path':bad}); raise AssertionError(f'越界路径被接受: {bad}')
+                except urllib.error.HTTPError as e: assert e.code==400, (bad, e.code)
+            assert not (pathlib.Path(directory)/'../outside.sqlite').exists()
             alt=str(pathlib.Path(directory)/'alt.sqlite')
             sw=api('/system/database',{'kind':'sqlite','path':alt})
             assert sw['database']=='sqlite' and sw['bootstrapped'] and sw['admin_password'], sw

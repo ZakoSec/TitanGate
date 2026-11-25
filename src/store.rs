@@ -241,6 +241,21 @@ pub(super) fn flow_json(r: &FlowRow) -> Value {
 
 // 数据库选择：postgres:// 走 PostgreSQL；sqlite: 走连接串；其余按 SQLite 文件路径；
 // 空值使用数据目录内默认库。连接失败直接报错，不自动切换数据库。
+// 词法路径规范化（不触文件系统）：消解 . 与 .. 分量，保留符号链接原样。
+pub(crate) fn normalize_path(p: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Result<(Db, Backend)> {
     let target = database.trim();
     if target.starts_with("postgres://") || target.starts_with("postgresql://") {
@@ -259,7 +274,26 @@ pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Resul
         let path = if target.is_empty() {
             data_dir.join("db/titangate.sqlite")
         } else {
-            std::path::PathBuf::from(target)
+            // 路径穿越防护：解析后的绝对路径必须位于数据目录内。
+            // 管理后台可在线切换数据库（并写入 .env 持久化），
+            // 不能因此获得数据目录之外的任意文件写入能力。
+            let resolved = std::path::Path::new(target);
+            let absolute = if resolved.is_absolute() {
+                resolved.to_path_buf()
+            } else {
+                data_dir.join(resolved)
+            };
+            let normalized = normalize_path(&absolute);
+            let root = normalize_path(data_dir);
+            anyhow::ensure!(
+                normalized.starts_with(&root),
+                "SQLite 路径必须在数据目录内，拒绝越界路径: {target}"
+            );
+            if !absolute.exists() && absolute.extension().is_none() {
+                // 带分隔符的相对写法（如 db/x.sqlite）落到目录上时建目录
+                anyhow::bail!("SQLite 路径不能是目录");
+            }
+            normalized
         };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

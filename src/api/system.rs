@@ -32,7 +32,25 @@ pub(super) async fn switch_database(
             }
             url.to_string()
         }
-        "sqlite" => input.path.trim().to_string(),
+        "sqlite" => {
+            let raw = input.path.trim();
+            if !raw.is_empty() {
+                // 提前拦截越界路径（connect 内部还有同样校验，此处给出更明确的位置提示）
+                let resolved = if std::path::Path::new(raw).is_absolute() {
+                    std::path::PathBuf::from(raw)
+                } else {
+                    a.dir.join(raw)
+                };
+                if !store::normalize_path(&resolved).starts_with(&store::normalize_path(&a.dir)) {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "SQLite 路径必须在数据目录内，不允许 ../ 或绝对路径越界".into(),
+                    ));
+                }
+            }
+            raw.to_string()
+        }
+
         _ => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
