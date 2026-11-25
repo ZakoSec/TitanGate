@@ -1,0 +1,138 @@
+// 全局共享状态与横切工具：App 装配、API 错误、会话鉴权、凭据加密与时间工具。
+// 下方的 pub(crate) use 兼作共享 prelude：兄弟模块经 crate 根的 pub(crate) use state::* 引用这些公共依赖。
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    XChaCha20Poly1305, XNonce,
+};
+use sqlx::Error as SqlxError;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) use crate::store::{flow_json, Backend, Db, FlowRow, ProjectRow, ReplayRow, Val};
+pub(crate) use anyhow::{Context, Result};
+pub(crate) use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+pub(crate) use base64::{engine::general_purpose::STANDARD, Engine};
+pub(crate) use futures_util::StreamExt;
+pub(crate) use rand::{rngs::OsRng, RngCore};
+pub(crate) use serde::Deserialize;
+pub(crate) use serde_json::{json, Value};
+pub(crate) use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+pub(crate) use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Mutex,
+    task::JoinHandle,
+};
+
+pub(crate) struct App {
+    pub(crate) db: Db,
+    pub(crate) backend: Backend,
+    pub(crate) dir: PathBuf,
+    pub(crate) key: [u8; 32],
+    pub(crate) host: String,
+    pub(crate) bind: String,
+    pub(crate) runs: Mutex<HashMap<String, Vec<JoinHandle<()>>>>,
+    pub(crate) client: reqwest::Client,
+    pub(crate) mitm: crate::mitm::Mitm,
+    pub(crate) admin_port: u16,
+    // 流量事件广播：(项目 ID, 流量摘要 JSON)，WebSocket 订阅端按项目过滤后推送前端。
+    pub(crate) hub: tokio::sync::broadcast::Sender<(String, Value)>,
+}
+pub(crate) type Shared = Arc<App>;
+pub(crate) type ApiResult = std::result::Result<Json<Value>, ApiError>;
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        eprintln!("operation failed: {e:#}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "操作失败，请检查服务端状态".into(),
+        )
+    }
+}
+impl From<SqlxError> for ApiError {
+    fn from(e: SqlxError) -> Self {
+        anyhow::Error::from(e).into()
+    }
+}
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+pub(crate) fn secret() -> String {
+    let mut b = [0; 24];
+    OsRng.fill_bytes(&mut b);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+pub(crate) fn encrypt(a: &App, p: &str) -> Result<String> {
+    let mut n = [0; 24];
+    OsRng.fill_bytes(&mut n);
+    let c = XChaCha20Poly1305::new((&a.key).into())
+        .encrypt(XNonce::from_slice(&n), p.as_bytes())
+        .map_err(|_| anyhow::anyhow!("encryption"))?;
+    Ok(format!("{}:{}", STANDARD.encode(n), STANDARD.encode(c)))
+}
+pub(crate) fn decrypt(a: &App, p: &str) -> Result<String> {
+    let (n, c) = p.split_once(':').context("ciphertext")?;
+    let n = STANDARD.decode(n)?;
+    anyhow::ensure!(n.len() == 24, "nonce");
+    let bytes = XChaCha20Poly1305::new((&a.key).into())
+        .decrypt(XNonce::from_slice(&n), STANDARD.decode(c)?.as_ref())
+        .map_err(|_| anyhow::anyhow!("decryption"))?;
+    Ok(String::from_utf8(bytes)?)
+}
+pub(crate) async fn auth(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
+    let token = h
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.split(';')
+                .find_map(|c| c.trim().strip_prefix("tg_session="))
+        })
+        .unwrap_or("");
+    let row: Option<(String,)> =
+        a.db.fetch_optional(
+            "SELECT username FROM sessions WHERE token=? AND expires>?",
+            &[Val::s(token), Val::i(now())],
+        )
+        .await?;
+    row.map(|r| r.0)
+        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()))
+}
+pub(crate) async fn owned(a: &App, h: &HeaderMap, id: &str) -> Result<(), ApiError> {
+    let owner = auth(a, h).await?;
+    let exists: Option<(String,)> =
+        a.db.fetch_optional(
+            "SELECT id FROM projects WHERE id=? AND owner=?",
+            &[Val::s(id), Val::s(owner)],
+        )
+        .await?;
+    if exists.is_none() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "项目不存在".into()));
+    }
+    Ok(())
+}
+pub(crate) fn private_write(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)?;
+    Ok(())
+}

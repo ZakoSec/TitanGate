@@ -1,0 +1,99 @@
+// 流量查询 API：列表/详情、CA 证书与 WebSocket 实时事件。
+use crate::*;
+use axum::{
+    extract::{
+        ws::{Message, WebSocketUpgrade},
+        Path, State,
+    },
+    http::HeaderMap,
+    Json,
+};
+use serde_json::json;
+use store::Val;
+
+pub(super) async fn ca(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
+    auth(&a, &h).await?;
+    Ok(Json(
+        json!({"pem":a.mitm.pem,"fingerprint":a.mitm.fingerprint}),
+    ))
+}
+// WebSocket 实时推送：认证与项目归属校验通过后升级，按项目过滤广播流量事件。
+pub(super) async fn ws_events(
+    State(a): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    owned(&a, &h, &id).await?;
+    let rx = a.hub.subscribe();
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _ = socket
+            .send(Message::Text(
+                json!({"type":"hello","project":id}).to_string().into(),
+            ))
+            .await;
+        eprintln!("流量页 WebSocket 已连接（项目 {id}）");
+        let mut rx = rx;
+        loop {
+            tokio::select! {
+                event = rx.recv() => match event {
+                    Ok((project, flow)) if project == id => {
+                        if socket.send(Message::Text(flow.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                incoming = socket.recv() => match incoming {
+                    Some(Ok(Message::Ping(p))) => {
+                        if socket.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => break,
+                },
+            }
+        }
+        eprintln!("流量页 WebSocket 已断开（项目 {id}）");
+    }))
+}
+pub(super) async fn flows(
+    State(a): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult {
+    owned(&a, &h, &id).await?;
+    let rows: Vec<FlowRow> = a
+        .db
+        .fetch_all(
+            "SELECT * FROM flows WHERE project=? AND wrapped=0 ORDER BY created_at DESC,id DESC LIMIT 100",
+            &[Val::s(&id)],
+        )
+        .await?;
+    Ok(Json(Value::Array(rows.iter().map(flow_json).collect())))
+}
+pub(super) async fn flow(
+    State(a): State<Shared>,
+    h: HeaderMap,
+    Path((id, f)): Path<(String, String)>,
+) -> ApiResult {
+    owned(&a, &h, &id).await?;
+    let r: FlowRow =
+        a.db.fetch_optional(
+            "SELECT * FROM flows WHERE project=? AND id=?",
+            &[Val::s(&id), Val::s(&f)],
+        )
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
+    let mut v = flow_json(&r);
+    let bytes = tokio::fs::read(a.dir.join("captures").join(format!("{f}.json")))
+        .await
+        .map_err(anyhow::Error::from)?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(anyhow::Error::from)?;
+    v["request"] = body["request"].clone();
+    v["response"] = body["response"].clone();
+    Ok(Json(v))
+}
