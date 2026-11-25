@@ -60,9 +60,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         assert 'Proxy-Authorization' not in self.headers
         if self.path == '/html':
             content = b'<html><head><title>Smoke Title</title></head><body>hello html body keyword</body></html>'
+        elif self.path == '/unicode':
+            content = '<html><head><title>Übung Café</title></head><body>unicode ok</body></html>'.encode()
         else:
             content = b'titangate-fixture-response'
-        self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8' if self.path == '/html' else 'text/plain'); self.send_header('Content-Length', str(len(content))); self.end_headers(); self.wfile.write(content)
+        is_html = self.path in ('/html','/unicode')
+        self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8' if is_html else 'text/plain'); self.send_header('Content-Length', str(len(content))); self.end_headers(); self.wfile.write(content)
     def log_message(self,*args): pass
 server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
 threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -165,6 +168,11 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert 'X-Payload-Header: sentinel' in pdet['request'], 'multipart 正文未如实保留'
         gdet=api(f'/projects/{custom["id"]}/flows/'+next(f for f in mflows if f['url'].endswith('/after-multipart'))['id'])
         assert gdet['request'].startswith(f'GET http://127.0.0.1:{fx}/after-multipart HTTP/1.1'), gdet['request'][:120]
+        # 非 ASCII 检索：走 Rust 小写副本列，两种后端结果一致（SQLite 的 SQL lower 仅 ASCII）
+        subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],f'http://127.0.0.1:{server.server_port}/unicode'],capture_output=True,check=True)
+        time.sleep(.3)
+        assert search('t"übung café"')==1, search('t"übung café"')
+        assert search('u"/UNICODE"')==1  # URL 检索词大小写不敏感（Rust 小写后匹配）
         # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
         assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
         try:
@@ -261,8 +269,8 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                 except OSError: return False
                 finally: s.close()
             assert port_open(project['http_port']), '前置：项目代理应在监听'
-            # 路径穿越防护：数据目录外（../ 与绝对路径）一律拒绝
-            for bad in ['../outside.sqlite','/tmp/titangate-escaped.sqlite']:
+            # 路径穿越防护：数据目录外（../ 与绝对路径）与 sqlite: 连接串一律拒绝
+            for bad in ['../outside.sqlite','/tmp/titangate-escaped.sqlite','sqlite:/tmp/evil.sqlite']:
                 try:
                     api('/system/database',{'kind':'sqlite','path':bad}); raise AssertionError(f'越界路径被接受: {bad}')
                 except urllib.error.HTTPError as e: assert e.code==400, (bad, e.code)
@@ -345,21 +353,35 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             # --reset-admin：.env 密码与库内哈希不一致时重建管理员
             reset_dir=tempfile.mkdtemp(prefix='titangate-reset-')
             try:
+                # 首启：生成初始密码并登录取一枚「旧 JWT」
                 first=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21486','--data-dir',reset_dir],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 for _ in range(100):
                     try: urllib.request.urlopen('http://127.0.0.1:21486/health',timeout=1); break
                     except Exception: time.sleep(.1)
-                first.terminate(); first.wait(timeout=10)
                 envf=pathlib.Path(reset_dir)/'.env'
-                rcreds=read_env(envf)
-                envf.write_text(f"ADMIN_USERNAME=admin\nADMIN_PASSWORD=reset-pass-42\n")
+                old_pw=read_env(envf)['ADMIN_PASSWORD']
+                old_jar=http.cookiejar.CookieJar(); old_client=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(old_jar))
+                lreq=urllib.request.Request('http://127.0.0.1:21486/api/login',data=json.dumps({'username':'admin','password':old_pw}).encode(),headers={'Content-Type':'application/json'})
+                json.load(old_client.open(lreq,timeout=5))
+                first.terminate(); first.wait(timeout=10)
+                # --reset-admin：新 .env 密码重写库内哈希，并轮换 JWT epoch
+                envf.write_text("ADMIN_USERNAME=admin\nADMIN_PASSWORD=reset-pass-42\n")
                 second=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21486','--data-dir',reset_dir,'--reset-admin'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 try:
                     for _ in range(100):
                         try: urllib.request.urlopen('http://127.0.0.1:21486/health',timeout=1); break
                         except Exception: time.sleep(.1)
+                    # 旧密码失效，新密码可登录
+                    bad=urllib.request.Request('http://127.0.0.1:21486/api/login',data=json.dumps({'username':'admin','password':old_pw}).encode(),headers={'Content-Type':'application/json'})
+                    try: urllib.request.urlopen(bad,timeout=5); raise AssertionError('旧密码仍可登录')
+                    except urllib.error.HTTPError as e: assert e.code==401
                     rr=urllib.request.Request('http://127.0.0.1:21486/api/login',data=json.dumps({'username':'admin','password':'reset-pass-42'}).encode(),headers={'Content-Type':'application/json'})
                     assert json.load(urllib.request.urlopen(rr,timeout=5))['username']=='admin', 'reset-admin 后应可用 .env 密码登录'
+                    # epoch 轮换后，重置前签发的旧 JWT 必须失效
+                    try:
+                        old_client.open(urllib.request.Request('http://127.0.0.1:21486/api/projects'),timeout=5)
+                        raise AssertionError('重置后旧 JWT 仍有效')
+                    except urllib.error.HTTPError as e: assert e.code==401
                 finally:
                     second.terminate(); second.wait(timeout=10)
             finally:

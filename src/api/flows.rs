@@ -12,7 +12,7 @@ use serde_json::json;
 use store::Val;
 
 pub(super) async fn ca(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
-    auth(&a, &h).await?;
+    cookie_username(&a, &h)?;
     Ok(Json(
         json!({"pem":a.mitm.pem,"fingerprint":a.mitm.fingerprint}),
     ))
@@ -24,7 +24,8 @@ pub(super) async fn ws_events(
     Path(id): Path<String>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    owned(&a, &h, &id).await?;
+    let db = a.db.read().await;
+    owned_db(&a, &db, &h, &id).await?;
     let rx = a.hub.subscribe();
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _ = socket
@@ -65,11 +66,9 @@ pub(super) async fn flows(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
-    owned(&a, &h, &id).await?;
-    let rows: Vec<FlowRow> = a
-        .db
-        .read()
-        .await
+    let db = a.db.read().await;
+    owned_db(&a, &db, &h, &id).await?;
+    let rows: Vec<FlowRow> = db
         .fetch_all(
             "SELECT * FROM flows WHERE project=? AND wrapped=0 ORDER BY created_at DESC,id DESC LIMIT 100",
             &[Val::s(&id)],
@@ -82,16 +81,15 @@ pub(super) async fn flow(
     h: HeaderMap,
     Path((id, f)): Path<(String, String)>,
 ) -> ApiResult {
-    owned(&a, &h, &id).await?;
-    let r: FlowRow =
-        a.db.read()
-            .await
-            .fetch_optional(
-                "SELECT * FROM flows WHERE project=? AND id=?",
-                &[Val::s(&id), Val::s(&f)],
-            )
-            .await?
-            .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
+    let db = a.db.read().await;
+    owned_db(&a, &db, &h, &id).await?;
+    let r: FlowRow = db
+        .fetch_optional(
+            "SELECT * FROM flows WHERE project=? AND id=?",
+            &[Val::s(&id), Val::s(&f)],
+        )
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
     let mut v = flow_json(&r);
     let bytes = tokio::fs::read(a.dir.join("captures").join(format!("{f}.json")))
         .await

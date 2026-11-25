@@ -1,8 +1,9 @@
 // 存储切换：管理后台在线切换 SQLite / PostgreSQL。
-// 流程：停止全部代理 → 连接目标库并迁移 → 主密钥一致性校验 → 空库重建管理员 →
-// 换库（写锁）→ 选择写入 .env → 恢复期望运行的项目。切换后旧会话失效，需重新登录。
+// 流程：停止全部代理 → 连接目标库并迁移 → 归属校验（项目密文 + 管理员哈希）→
+// 空库重建管理员 → .env 先落盘 → 换库（写锁）→ 恢复期望运行的项目。
+// 登录会话为 JWT（由本机 master.key 派生密钥签发、不落库），切换后保持有效。
 use crate::*;
-use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
+use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::extract::State;
 use proxy::start_proxy;
 use serde::Deserialize;
@@ -20,7 +21,7 @@ pub(super) async fn switch_database(
     h: HeaderMap,
     Json(input): Json<SwitchDb>,
 ) -> ApiResult {
-    auth(&a, &h).await?;
+    cookie_username(&a, &h)?;
     let selection = match input.kind.as_str() {
         "postgres" => {
             let url = input.url.trim();
@@ -34,6 +35,13 @@ pub(super) async fn switch_database(
         }
         "sqlite" => {
             let raw = input.path.trim();
+            if raw.starts_with("sqlite:") {
+                // sqlite: 连接串等价于任意路径（含内存库），仅保留给启动参数使用。
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "切换接口请填写普通文件路径（数据目录内）".into(),
+                ));
+            }
             if !raw.is_empty() {
                 // 越界路径在此给出明确错误；通过后规范化为相对数据目录的路径持久化。
                 store::resolve_sqlite_path(raw, &a.dir)
@@ -41,7 +49,6 @@ pub(super) async fn switch_database(
             }
             store::canonical_target(raw, &a.dir)
         }
-
         _ => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -51,71 +58,24 @@ pub(super) async fn switch_database(
     };
     // 停止全部代理监听与活动连接：切换期间流量会中断，前端提交前已明确提示。
     let stopped = stop_all(&a).await;
-    // 先在写锁外完成连接、迁移与校验，失败则保留原库、无需回滚。
-    let connect = store::connect(&selection, &a.dir).await;
-    let new_db = match connect {
-        Ok((db, backend)) => {
-            if let Err(e) = store::migrate(&db, backend).await {
-                let _ = db.close().await;
-                restart_stopped(&a, &stopped).await;
-                return Err(anyhow::anyhow!("目标库迁移失败: {e}").into());
-            }
-            db
-        }
+    // 连接、迁移与校验全部在写锁外完成；此后任何失败都必须恢复代理并保留原库。
+    let prepared = prepare(&a, &selection).await;
+    let (new_db, boot, bootstrap_kind) = match prepared {
+        Ok(v) => v,
         Err(e) => {
             restart_stopped(&a, &stopped).await;
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                format!("无法连接目标数据库: {e:#}"),
-            ));
+            return Err(e);
         }
     };
-    // 主密钥一致性：目标库已有项目但无法用本实例密钥解密 → 属于其他实例，拒绝切换。
-    let existing: Option<(String,)> = new_db
-        .fetch_optional("SELECT password FROM projects", &[])
-        .await?;
-    if let Some((cipher,)) = &existing {
-        if decrypt(&a, cipher).is_err() {
-            let _ = new_db.close().await;
-            restart_stopped(&a, &stopped).await;
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "目标数据库已由其他实例写入（主密钥不匹配），已取消切换".into(),
-            ));
-        }
-    }
-    // 空库重建管理员：账号密码取 .env（ADMIN_USERNAME / ADMIN_PASSWORD）。
-    // bootstrap 状态：generated=.env 未配置密码随机生成（需回显保存）；
-    // env=沿用 .env 配置（无需回显）；none=目标库已有账号。
-    let mut boot = None;
-    let mut bootstrap_kind = "none";
-    let count: (i64,) = new_db.fetch_one("SELECT COUNT(*) FROM users", &[]).await?;
-    if count.0 == 0 {
-        // 凭据只存 .env：已配置则沿用；缺失则生成并写回（同时回显给用户）。
-        let (username, password, generated) =
-            envfile::ensure_admin(&a.dir).map_err(|e| anyhow::anyhow!("写入 .env 失败: {e}"))?;
-        bootstrap_kind = if generated { "generated" } else { "env" };
-        let hash = Argon2::default()
-            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?
-            .to_string();
-        new_db
-            .execute(
-                "INSERT INTO users VALUES(?,?)",
-                &[Val::s(&username), Val::s(hash)],
-            )
-            .await?;
-        if generated {
-            boot = Some((username, password));
-        }
-    }
-    // 换库：写锁瞬时持有；旧库在锁外优雅关闭。
-    let old = std::mem::replace(&mut *a.db.write().await, new_db);
-    *a.db_target.lock().unwrap() = selection.clone();
+    // .env 先落盘再换库：两者任一失败都不会出现「运行库与 .env 不一致」；
+    // 进程若在两步之间崩溃，重启后加载的正是已写入 .env 的目标库。
     if !a.database_locked {
         envfile::set(&a.dir, "DATABASE_URL", &selection)
             .map_err(|e| anyhow::anyhow!("写入 .env 失败: {e}"))?;
     }
+    // 换库：写锁瞬时持有；旧库在锁外优雅关闭。
+    let old = std::mem::replace(&mut *a.db.write().await, new_db);
+    *a.db_target.lock().unwrap() = selection.clone();
     let _ = old.close().await;
     // 新库中期望运行的项目自动恢复（与应用重启行为一致）。
     for (id,) in
@@ -140,8 +100,92 @@ pub(super) async fn switch_database(
         "locked":a.database_locked,
     })))
 }
+// 目标库准备：连接、迁移、归属校验、空库重建管理员。
+// 任何一步失败都关闭目标库连接并返回错误（调用方负责恢复代理）。
+async fn prepare(
+    a: &App,
+    selection: &str,
+) -> Result<(Db, Option<(String, String)>, &'static str), ApiError> {
+    let (new_db, backend) = store::connect(selection, &a.dir)
+        .await
+        .map_err(|e| ApiError(StatusCode::CONFLICT, format!("无法连接目标数据库: {e:#}")))?;
+    if let Err(e) = store::migrate(&new_db, backend).await {
+        let _ = new_db.close().await;
+        return Err(anyhow::anyhow!("目标库迁移失败: {e}").into());
+    }
+    // 归属校验 1：项目密文必须能用本实例主密钥解密，否则是其他实例写入的库。
+    let existing: Option<(String,)> = new_db
+        .fetch_optional("SELECT password FROM projects", &[])
+        .await?;
+    if let Some((cipher,)) = &existing {
+        if decrypt(a, cipher).is_err() {
+            let _ = new_db.close().await;
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "目标数据库已由其他实例写入（主密钥不匹配），已取消切换".into(),
+            ));
+        }
+    }
+    // 空库重建管理员；非空库做归属校验 2：
+    // 目标库含管理员但没有任何项目时，校验其哈希与本实例 .env 密码一致，
+    // 不一致视为其他实例初始化的库（否则切换后一旦会话过期就会被锁在外面）。
+    let count: (i64,) = new_db.fetch_one("SELECT COUNT(*) FROM users", &[]).await?;
+    let env = envfile::load(&a.dir);
+    let env_username = env.get("ADMIN_USERNAME").cloned().unwrap_or("admin".into());
+    let env_password = envfile::admin_password(&a.dir);
+    if count.0 > 0 {
+        if existing.is_none() {
+            let row: Option<(String, String)> = new_db
+                .fetch_optional(
+                    "SELECT username,password FROM users WHERE username=?",
+                    &[Val::s(&env_username)],
+                )
+                .await?;
+            let matches = match (row, env_password) {
+                (Some((_, hash)), Some(pw)) => PasswordHash::new(&hash)
+                    .map(|parsed| {
+                        Argon2::default()
+                            .verify_password(pw.as_bytes(), &parsed)
+                            .is_ok()
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !matches {
+                let _ = new_db.close().await;
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "目标库已由其他实例初始化（管理员凭据与本实例 .env 不一致），已取消切换；\
+                     如确属本实例数据请核对 .env 的 ADMIN_PASSWORD 后重试"
+                        .into(),
+                ));
+            }
+        }
+        return Ok((new_db, None, "none"));
+    }
+    // 空库：凭据只存 .env，已配置则沿用；缺失则生成并写回（同时回显给用户）。
+    let (username, password, generated) =
+        envfile::ensure_admin(&a.dir).map_err(|e| anyhow::anyhow!("写入 .env 失败: {e}"))?;
+    let bootstrap_kind = if generated { "generated" } else { "env" };
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        .to_string();
+    new_db
+        .execute(
+            "INSERT INTO users VALUES(?,?)",
+            &[Val::s(&username), Val::s(hash)],
+        )
+        .await?;
+    let boot = if generated {
+        Some((username, password))
+    } else {
+        None
+    };
+    Ok((new_db, boot, bootstrap_kind))
+}
 // 停止全部项目的监听与任务，返回被停止的项目 ID（用于失败回滚时恢复）。
-async fn stop_all(a: &Shared) -> Vec<String> {
+pub(super) async fn stop_all(a: &Shared) -> Vec<String> {
     let mut runs = a.runs.lock().await;
     let ids: Vec<String> = runs.keys().cloned().collect();
     for (_, tasks) in runs.iter_mut() {

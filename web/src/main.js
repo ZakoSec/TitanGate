@@ -238,7 +238,7 @@ createApp({
         <input class="inp" type="password" v-model="login.password" autocomplete="current-password" required>
         <button class="btn acc block" :disabled="loginBusy">{{loginBusy ? '登录中…' : '登 录'}}</button>
       </form>
-      <p class="lg-hint">初始管理员凭据保存在数据目录 bootstrap/admin.txt</p>
+      <p class="lg-hint">管理员凭据保存在数据目录 .env（ADMIN_USERNAME / ADMIN_PASSWORD）</p>
     </div>
   </div>
 
@@ -377,7 +377,7 @@ createApp({
           <template v-else>
             <p style="margin: 4px 0 10px">已切换至 <b>{{dbModal.result.database === 'postgres' ? 'PostgreSQL' : 'SQLite'}}</b>：<code class="mono">{{dbModal.result.target}}</code></p>
             <template v-if="dbModal.result.bootstrap_kind === 'generated'">
-              <p class="dim">目标库为空库且 .env 未配置管理员密码，已随机生成（同时写入 bootstrap/admin.txt）：</p>
+              <p class="dim">目标库为空库且 .env 未配置管理员密码，已随机生成并写回 .env：</p>
               <div class="cred-row"><span class="cred-k">用户名</span><code>{{dbModal.result.admin_username}}</code></div>
               <div class="cred-row"><span class="cred-k">密码</span><code>{{dbModal.result.admin_password}}</code></div>
               <p class="dim">请立即复制保存，下次登录该库时使用。</p>

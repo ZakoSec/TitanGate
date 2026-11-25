@@ -89,7 +89,11 @@ pub(super) fn hop(name: &str) -> bool {
 fn head_text(p: &Proxy, method: &str, raw_target: &str, headers: &HeaderMap) -> String {
     match rawhead::take_for(&p.heads, method, raw_target) {
         Some(raw) => render_head(&raw),
-        None => format!("{method} {raw_target} HTTP/1.1\n{}", safe_headers(headers)),
+        // 兜底同样以单个换行收尾，与原文路径一致：头/正文恰一个空行。
+        None => format!(
+            "{method} {raw_target} HTTP/1.1\n{}\n",
+            safe_headers(headers)
+        ),
     }
 }
 // 展示用请求头原文：剔除代理认证头，\r\n 统一为 \n。
@@ -116,11 +120,30 @@ pub(super) fn render_head(raw: &str) -> String {
     out
 }
 // CONNECT 隧道：项目开启 MITM 时解密，否则原样转发。
-// 头部名保持解析后的原样（http crate 小写）；仅在响应原文头部未捕获时作兜底。
+// 头部名常规大小写（content-type → Content-Type）。http crate 解析后仅保留小写，
+// 上游原始大小写经 reqwest 不可得，按惯例重建展示。
+fn canonical_name(name: &str) -> String {
+    name.split('-')
+        .map(|part| {
+            let mut c = part.chars();
+            match c.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + c.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
 pub(super) fn safe_headers(h: &HeaderMap) -> String {
     h.iter()
         .filter(|(k, _)| k.as_str() != "proxy-authorization")
-        .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("[binary]")))
+        .map(|(k, v)| {
+            format!(
+                "{}: {}",
+                canonical_name(k.as_str()),
+                v.to_str().unwrap_or("[binary]")
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

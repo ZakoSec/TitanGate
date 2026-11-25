@@ -212,8 +212,10 @@ fn push_contains(
 }
 fn render_term(t: &QTerm, sql: &mut String, args: &mut Vec<Val>, backend: Backend) {
     match t {
-        QTerm::Url(v) => push_contains("lower(url)", v, sql, args, backend),
-        QTerm::Title(v) => push_contains("lower(title)", v, sql, args, backend),
+        // url/title 检索走 Rust 小写副本列：SQLite 的 SQL lower() 仅 ASCII，
+        // 直接 lower(列) 会让非 ASCII 检索词在两种后端结果不一致。
+        QTerm::Url(v) => push_contains("search_url", v, sql, args, backend),
+        QTerm::Title(v) => push_contains("search_title", v, sql, args, backend),
         QTerm::Head(v) => push_contains("search_head", v, sql, args, backend),
         QTerm::Body(v) => push_contains("search_body", v, sql, args, backend),
         QTerm::Method(v) => push_contains("lower(method)", v, sql, args, backend),
@@ -236,8 +238,8 @@ fn render_term(t: &QTerm, sql: &mut String, args: &mut Vec<Val>, backend: Backen
         }
         QTerm::Any(v) => {
             let fields = [
-                "lower(url)",
-                "lower(title)",
+                "search_url",
+                "search_title",
                 "search_head",
                 "search_body",
                 "lower(error)",
@@ -310,7 +312,7 @@ fn push_filters(
             // 语法不可解析（如孤立右括号）时退回旧的 URL+错误检索，保证不出错。
             None => {
                 sql.push_str(" AND (");
-                push_contains("lower(url)", f.q.trim(), sql, args, backend);
+                push_contains("search_url", f.q.trim(), sql, args, backend);
                 sql.push_str(" OR ");
                 push_contains("lower(error)", f.q.trim(), sql, args, backend);
                 sql.push(')');
@@ -353,38 +355,33 @@ pub(super) async fn history(
     Path(id): Path<String>,
     Query(f): Query<Filter>,
 ) -> ApiResult {
-    owned(&a, &h, &id).await?;
+    // 整个请求持同一读锁：避免并发存储切换把一次查询拆到两个库或换错方言。
+    let db = a.db.read().await;
+    owned_db(&a, &db, &h, &id).await?;
     if f.q.len() > 500 {
         return Err(ApiError(StatusCode::BAD_REQUEST, "搜索条件过长".into()));
     }
     let page = f.page.unwrap_or(1).clamp(1, 1_000_000);
     let limit = f.limit.unwrap_or(50).clamp(1, 200);
-    let backend = a.db.read().await.backend();
+    let backend = db.backend();
     let seq = backend.seq_col();
-    let max: (i64,) =
-        a.db.read()
-            .await
-            .fetch_one(
-                &format!("SELECT COALESCE(MAX({seq}),0) FROM flows WHERE project=?"),
-                &[Val::s(&id)],
-            )
-            .await?;
+    let max: (i64,) = db
+        .fetch_one(
+            &format!("SELECT COALESCE(MAX({seq}),0) FROM flows WHERE project=?"),
+            &[Val::s(&id)],
+        )
+        .await?;
     let snapshot = f.snapshot.unwrap_or(max.0).min(max.0).max(0);
     let mut where_sql = String::new();
     let mut args = Vec::new();
     push_filters(&mut where_sql, &mut args, backend, &id, &f, snapshot);
-    let total: (i64,) =
-        a.db.read()
-            .await
-            .fetch_one(&format!("SELECT COUNT(*) FROM flows{where_sql}"), &args)
-            .await?;
+    let total: (i64,) = db
+        .fetch_one(&format!("SELECT COUNT(*) FROM flows{where_sql}"), &args)
+        .await?;
     let mut query_args = args.clone();
     query_args.push(Val::i(limit));
     query_args.push(Val::i((page - 1) * limit));
-    let rows: Vec<FlowRow> = a
-        .db
-        .read()
-        .await
+    let rows: Vec<FlowRow> = db
         .fetch_all(
             &format!("SELECT * FROM flows{where_sql} ORDER BY created_at DESC,{seq} DESC LIMIT ? OFFSET ?"),
             &query_args,
@@ -395,11 +392,7 @@ pub(super) async fn history(
         Backend::Sqlite => "SELECT COUNT(*) AS total,COALESCE(SUM(state IN ('connecting','active')),0) AS active,COALESCE(SUM(error<>'' OR status>=400),0) AS errors FROM flows WHERE project=? AND wrapped=0",
         Backend::Postgres => "SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN state IN ('connecting','active') THEN 1 ELSE 0 END),0) AS active,COALESCE(SUM(CASE WHEN error<>'' OR status>=400 THEN 1 ELSE 0 END),0) AS errors FROM flows WHERE project=? AND wrapped=0",
     };
-    let stats: (i64, i64, i64) =
-        a.db.read()
-            .await
-            .fetch_one(stats_sql, &[Val::s(&id)])
-            .await?;
+    let stats: (i64, i64, i64) = db.fetch_one(stats_sql, &[Val::s(&id)]).await?;
     Ok(Json(
         json!({"items":rows.iter().map(flow_json).collect::<Vec<_>>(),"total":total.0,"page":page,"limit":limit,"snapshot":snapshot,"stats":{"total":stats.0,"active":stats.1,"errors":stats.2}}),
     ))
@@ -442,16 +435,15 @@ pub(super) async fn replay(
     Path((id, source)): Path<(String, String)>,
     Json(input): Json<ReplayInput>,
 ) -> ApiResult {
-    owned(&a, &h, &id).await?;
-    let source_row: ReplayRow =
-        a.db.read()
-            .await
-            .fetch_optional(
-                "SELECT method,state,truncated FROM flows WHERE project=? AND id=?",
-                &[Val::s(&id), Val::s(&source)],
-            )
-            .await?
-            .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
+    let db = a.db.read().await;
+    owned_db(&a, &db, &h, &id).await?;
+    let source_row: ReplayRow = db
+        .fetch_optional(
+            "SELECT method,state,truncated FROM flows WHERE project=? AND id=?",
+            &[Val::s(&id), Val::s(&source)],
+        )
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
     let method: String = source_row.method;
     if matches!(method.as_str(), "CONNECT" | "SOCKS5")
         || source_row.state != "completed"

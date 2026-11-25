@@ -16,28 +16,34 @@ pub(super) struct Login {
     username: String,
     password: String,
 }
-pub(super) async fn health(State(a): State<Shared>) -> ApiResult {
+pub(super) async fn health(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
     let backend = a.db.read().await.backend();
-    let raw = a.db_target.lock().unwrap().clone();
-    Ok(Json(json!({
-        "status":"ok",
-        "database":backend.name(),
-        "target":display_target(&raw, &a.dir),
-        "locked":a.database_locked,
-    })))
+    // 数据库目标地址与锁定状态仅对已登录会话返回；
+    // 未认证访问只暴露监控所需的最小信息。
+    match cookie_username(&a, &h) {
+        Ok(_) => {
+            let raw = a.db_target.lock().unwrap().clone();
+            Ok(Json(json!({
+                "status":"ok",
+                "database":backend.name(),
+                "target":display_target(&raw, &a.dir),
+                "locked":a.database_locked,
+            })))
+        }
+        Err(_) => Ok(Json(json!({"status":"ok","database":backend.name()}))),
+    }
 }
 pub(super) async fn login(
     State(a): State<Shared>,
     Json(input): Json<Login>,
 ) -> Result<Response, ApiError> {
-    let row: Option<(String,)> =
-        a.db.read()
-            .await
-            .fetch_optional(
-                "SELECT password FROM users WHERE username=?",
-                &[Val::s(&input.username)],
-            )
-            .await?;
+    let db = a.db.read().await;
+    let row: Option<(String,)> = db
+        .fetch_optional(
+            "SELECT password FROM users WHERE username=?",
+            &[Val::s(&input.username)],
+        )
+        .await?;
     let valid = row
         .and_then(|(hash,)| {
             PasswordHash::new(&hash).ok().map(|h| {
@@ -64,7 +70,7 @@ pub(super) async fn login(
         .into_response())
 }
 pub(super) async fn me(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
-    Ok(Json(json!({"username":auth(&a,&h).await?})))
+    Ok(Json(json!({"username":cookie_username(&a,&h)?})))
 }
 // JWT 无服务端状态：登出即客户端弃置 Cookie（令牌本身到 TTL 自然失效）。
 pub(super) async fn logout() -> Response {

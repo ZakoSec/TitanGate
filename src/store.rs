@@ -10,7 +10,6 @@ use sqlx::{
     },
     FromRow, PgPool, Postgres, Row, Sqlite, SqlitePool,
 };
-use std::str::FromStr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Backend {
@@ -317,8 +316,20 @@ pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Resul
             )?;
         return Ok((Db::Pg(pool), Backend::Postgres));
     }
-    let options = if target.starts_with("sqlite:") {
-        SqliteConnectOptions::from_str(target).context("SQLite 连接串无效")?
+    let options = if let Some(rest) = target
+        .strip_prefix("sqlite:")
+        .map(|r| r.trim_start_matches("//"))
+    {
+        // sqlite: 连接串同样受数据目录约束；内存库会随切换/重启静默丢数据，一并拒绝。
+        anyhow::ensure!(
+            !rest.is_empty() && rest != ":memory:",
+            "不支持 sqlite::memory:；请使用数据目录内的 SQLite 文件路径"
+        );
+        let path = resolve_sqlite_path(rest, data_dir)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        SqliteConnectOptions::new().filename(path)
     } else {
         // 路径穿越防护：解析后的绝对路径必须位于数据目录内。
         // 管理后台可在线切换数据库（并写入 .env 持久化），
@@ -383,9 +394,26 @@ const V2_COLUMNS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 /// 迁移步骤：(版本, SQLite 语句, PG 语句, 幂等加列)。
+/// 版本 3：URL/标题的检索副本列，入库存 Rust 全 Unicode 小写——
+/// SQLite 的 SQL lower() 仅覆盖 ASCII，非 ASCII 检索词在两种后端会结果不一致。
+const V3_COLUMNS: &[(&str, &str, &str, &str)] = &[
+    (
+        "flows",
+        "search_url",
+        "search_url TEXT NOT NULL DEFAULT ''",
+        "search_url TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "flows",
+        "search_title",
+        "search_title TEXT NOT NULL DEFAULT ''",
+        "search_title TEXT NOT NULL DEFAULT ''",
+    ),
+];
 const MIGRATIONS: &[(i64, &[&str], &[&str], &[(&str, &str, &str, &str)])] = &[
     (1, SQLITE_BASELINE, PG_BASELINE, &[]),
     (2, &[], &[], V2_COLUMNS),
+    (3, &[], &[], V3_COLUMNS),
 ];
 
 /// v0.1 时代靠启动时 PRAGMA 补列的基线列：(表, 列, SQLite 定义, PG 定义)。
@@ -513,6 +541,22 @@ pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
             let msg = e.to_string().to_lowercase();
             if !(msg.contains("unique") || msg.contains("duplicate")) {
                 return Err(e);
+            }
+        }
+        if version == 3 {
+            // 既有行回填检索副本（Rust 小写，不依赖 SQL lower 的方言差异）。
+            let rows: Vec<(String, String, String)> =
+                db.fetch_all("SELECT id,url,title FROM flows", &[]).await?;
+            for (id, url, title) in rows {
+                db.execute(
+                    "UPDATE flows SET search_url=?,search_title=? WHERE id=?",
+                    &[
+                        Val::s(url.to_lowercase()),
+                        Val::s(title.to_lowercase()),
+                        Val::s(id),
+                    ],
+                )
+                .await?;
             }
         }
     }

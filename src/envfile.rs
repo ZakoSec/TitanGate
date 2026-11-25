@@ -85,7 +85,7 @@ pub(crate) fn migrate_legacy(dir: &Path) {
     if !legacy.exists() {
         return;
     }
-    if load(dir).contains_key("ADMIN_PASSWORD") {
+    if admin_password(dir).is_some() {
         let _ = std::fs::remove_file(&legacy);
         let _ = std::fs::remove_dir(dir.join("bootstrap"));
         return;
@@ -120,16 +120,25 @@ pub(crate) fn secure(dir: &Path) {
         let _ = std::fs::set_permissions(dir.join(".env"), std::fs::Permissions::from_mode(0o600));
     }
 }
-/// 确保 .env 中存在管理员凭据；缺失时生成并持久化。
+/// 管理员密码配置值：仅当 .env 存在 ADMIN_PASSWORD 且非空时返回 Some。
+/// 空值（如照模板漏填）视为未配置，避免生成「空密码管理员」。
+pub(crate) fn admin_password(dir: &Path) -> Option<String> {
+    load(dir)
+        .get("ADMIN_PASSWORD")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+/// 确保 .env 中存在管理员凭据；缺失（或为空）时生成并持久化。
 /// 返回 (用户名, 密码, 是否本次生成)。
 pub(crate) fn ensure_admin(dir: &Path) -> Result<(String, String, bool), std::io::Error> {
     let env = load(dir);
     let username = env
         .get("ADMIN_USERNAME")
-        .cloned()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "admin".into());
-    if let Some(password) = env.get("ADMIN_PASSWORD") {
-        return Ok((username, password.clone(), false));
+    if let Some(password) = admin_password(dir) {
+        return Ok((username, password, false));
     }
     let password = crate::secret();
     set(dir, "ADMIN_USERNAME", &username)?;

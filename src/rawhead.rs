@@ -169,6 +169,13 @@ impl<S> RawCapture<S> {
                 // 窗口首行不像请求行：视作正文/噪声分片，丢弃（take_for 校验兜底）。
                 if is_request_head(&head) {
                     self.push_head(&head);
+                    // 头之后若正文与头同批到达，缓冲区里的正文前缀同样计入
+                    // Content-Length 跳过，避免吞掉 keep-alive 下一请求的请求行。
+                    let n = (self.body_skip.min(self.buf.len() as u64)) as usize;
+                    if n > 0 {
+                        self.buf.drain(..n);
+                        self.body_skip -= n as u64;
+                    }
                 }
             }
             if self.buf.len() > HEAD_WINDOW_MAX {

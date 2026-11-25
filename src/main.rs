@@ -149,11 +149,10 @@ async fn main() -> Result<()> {
         }
     } else {
         // 一致性校验：.env 中的密码必须能验证当前管理员哈希，否则提示恢复方式。
-        let env_now = envfile::load(&args.data_dir);
         let row: Option<(String, String)> = db
             .fetch_optional("SELECT username,password FROM users", &[])
             .await?;
-        if let (Some((username, hash)), Some(pw)) = (row, env_now.get("ADMIN_PASSWORD").cloned()) {
+        if let (Some((username, hash)), Some(pw)) = (row, envfile::admin_password(&args.data_dir)) {
             let ok = PasswordHash::new(&hash)
                 .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
                 .unwrap_or(false);
@@ -165,6 +164,12 @@ async fn main() -> Result<()> {
             }
         }
     }
+    // JWT epoch：--reset-admin 时轮换（旧令牌全部失效），平时加载或首次创建。
+    let jwt_epoch = if args.reset_admin {
+        state::rotate_epoch(&args.data_dir)?
+    } else {
+        state::load_or_create_epoch(&args.data_dir)?
+    };
     let root_ca = mitm::load_or_create(&args.data_dir)?;
     let app = Arc::new(App {
         db: RwLock::new(db),
@@ -172,7 +177,7 @@ async fn main() -> Result<()> {
         database_locked: locked,
         dir: args.data_dir,
         key,
-        jwt_key: state::derive_jwt_key(&key),
+        jwt_key: state::derive_jwt_key(&key, &jwt_epoch),
         host: args.public_host,
         bind: args.proxy_bind,
         runs: Mutex::new(HashMap::new()),

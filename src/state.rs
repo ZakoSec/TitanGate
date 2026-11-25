@@ -121,15 +121,39 @@ pub(crate) struct SessionClaims {
     pub(crate) sub: String, // username
     pub(crate) exp: i64,
 }
-// 从 master.key 派生独立的令牌签名密钥（域分隔，不复用加密密钥）。
-pub(crate) fn derive_jwt_key(master: &[u8; 32]) -> [u8; 32] {
+// 从 master.key 与 epoch 派生独立的令牌签名密钥（域分隔，不复用加密密钥）。
+// epoch 存于 keys/jwt-epoch：--reset-admin 时轮换，既有 JWT 立即全部失效
+//（纯 JWT 无法单点吊销，以「换钥」覆盖重置场景）。
+pub(crate) fn derive_jwt_key(master: &[u8; 32], epoch: &str) -> [u8; 32] {
     let mut okm = [0u8; 32];
     ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA256, master)
-        .expand(&[b"titangate/session/jwt"], ring::hkdf::HKDF_SHA256)
+        .expand(
+            &[b"titangate/session/jwt", epoch.as_bytes()],
+            ring::hkdf::HKDF_SHA256,
+        )
         .expect("hkdf")
         .fill(&mut okm)
         .expect("hkdf");
     okm
+}
+pub(crate) fn load_or_create_epoch(data_dir: &std::path::Path) -> Result<String> {
+    let path = data_dir.join("keys/jwt-epoch");
+    if path.exists() {
+        let text = std::fs::read_to_string(&path)?;
+        let text = text.trim();
+        if !text.is_empty() {
+            return Ok(text.to_string());
+        }
+    }
+    let epoch = secret();
+    private_write(&path, epoch.as_bytes())?;
+    Ok(epoch)
+}
+pub(crate) fn rotate_epoch(data_dir: &std::path::Path) -> Result<String> {
+    let path = data_dir.join("keys/jwt-epoch");
+    let epoch = secret();
+    std::fs::write(&path, epoch.as_bytes())?;
+    Ok(epoch)
 }
 pub(crate) fn sign_session(a: &App, username: &str) -> Result<String> {
     let claims = SessionClaims {
@@ -140,16 +164,17 @@ pub(crate) fn sign_session(a: &App, username: &str) -> Result<String> {
     let key = jsonwebtoken::EncodingKey::from_secret(&a.jwt_key);
     Ok(jsonwebtoken::encode(&header, &claims, &key)?)
 }
-// 验签并取出用户名；纯凭据校验不查库（TTL 24h，边缘情况见设计说明）。
-pub(crate) fn verify_session(a: &App, token: &str) -> Result<String> {
-    let key = jsonwebtoken::DecodingKey::from_secret(&a.jwt_key);
+// 验签并取出用户名：JWT 纯凭据校验，不触库（会话生命周期与数据库选择解耦）。
+fn verify_session_token(jwt_key: &[u8; 32], token: &str) -> Result<String> {
+    let key = jsonwebtoken::DecodingKey::from_secret(jwt_key);
     let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.validate_exp = true;
     validation.leeway = 0;
     let data = jsonwebtoken::decode::<SessionClaims>(token, &key, &validation)?;
     Ok(data.claims.sub)
 }
-pub(crate) async fn auth(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
+// 请求鉴权：取 Cookie 中的会话并验出用户名（仅依赖 App 内启动后不变的 jwt_key）。
+pub(crate) fn cookie_username(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
     let token = h
         .get("cookie")
         .and_then(|v| v.to_str().ok())
@@ -158,22 +183,33 @@ pub(crate) async fn auth(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
                 .find_map(|c| c.trim().strip_prefix("tg_session="))
         })
         .unwrap_or("");
-    verify_session(a, token).map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()))
+    verify_session_token(&a.jwt_key, token)
+        .map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()))
 }
-pub(crate) async fn owned(a: &App, h: &HeaderMap, id: &str) -> Result<(), ApiError> {
-    let owner = auth(a, h).await?;
-    let exists: Option<(String,)> =
-        a.db.read()
-            .await
-            .fetch_optional(
-                "SELECT id FROM projects WHERE id=? AND owner=?",
-                &[Val::s(id), Val::s(owner)],
-            )
-            .await?;
+// 项目归属校验：鉴权（JWT，不触库）后用调用方持有的连接池校验。
+// 传 guard 而非 App：切换数据库期间持有同一读锁可保证「校验与后续操作
+// 落在同一库」，避免一次请求被拆到两个库（含跨用户读取）。
+pub(crate) async fn owned_db(a: &App, db: &Db, h: &HeaderMap, id: &str) -> Result<(), ApiError> {
+    let owner = cookie_username(a, h)?;
+    let exists: Option<(String,)> = db
+        .fetch_optional(
+            "SELECT id FROM projects WHERE id=? AND owner=?",
+            &[Val::s(id), Val::s(owner)],
+        )
+        .await?;
     if exists.is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, "项目不存在".into()));
     }
     Ok(())
+}
+// 中止并排空一组代理任务（settings/stop/delete/切换共用）。
+pub(crate) async fn drain_tasks(tasks: &mut Vec<JoinHandle<()>>) {
+    for task in tasks.iter() {
+        task.abort();
+    }
+    for task in tasks.drain(..) {
+        let _ = task.await;
+    }
 }
 pub(crate) fn private_write(path: &std::path::Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
