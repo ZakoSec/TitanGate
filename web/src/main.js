@@ -376,13 +376,15 @@ createApp({
           </template>
           <template v-else>
             <p style="margin: 4px 0 10px">已切换至 <b>{{dbModal.result.database === 'postgres' ? 'PostgreSQL' : 'SQLite'}}</b>：<code class="mono">{{dbModal.result.target}}</code></p>
-            <template v-if="dbModal.result.bootstrapped">
-              <p class="dim">目标库为空库，已自动创建管理员（凭据已写入 bootstrap/admin.txt）：</p>
+            <template v-if="dbModal.result.bootstrap_kind === 'generated'">
+              <p class="dim">目标库为空库且 .env 未配置管理员密码，已随机生成（同时写入 bootstrap/admin.txt）：</p>
               <div class="cred-row"><span class="cred-k">用户名</span><code>{{dbModal.result.admin_username}}</code></div>
               <div class="cred-row"><span class="cred-k">密码</span><code>{{dbModal.result.admin_password}}</code></div>
               <p class="dim">请立即复制保存，下次登录该库时使用。</p>
             </template>
-            <p v-else class="dim">当前登录在新库中保持有效（会话由本机密钥签发，不随数据库切换失效）。</p>
+            <p v-else-if="dbModal.result.bootstrap_kind === 'env'" class="dim">目标库为空库，管理员沿用 .env 配置的 ADMIN_USERNAME / ADMIN_PASSWORD，无需额外操作。</p>
+            <p v-else class="dim">目标库已有账号，登录凭据不变。</p>
+            <p class="dim">当前登录在新库中保持有效（会话由本机密钥签发，不随数据库切换失效）。</p>
           </template>
         </div>
         <div class="m-foot">
@@ -391,7 +393,7 @@ createApp({
             <button class="btn danger" :disabled="dbModal.busy" @click="submitDbSwitch">{{dbModal.busy ? '切换中…' : '停止代理并切换'}}</button>
           </template>
           <template v-else>
-            <button class="btn ghost" @click="copyDbCreds">复制凭据</button>
+            <button v-if="dbModal.result.bootstrap_kind === 'generated'" class="btn ghost" @click="copyDbCreds">复制凭据</button>
             <button class="btn acc" @click="afterDbSwitch">完成</button>
           </template>
         </div>

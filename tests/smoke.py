@@ -257,8 +257,9 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             assert not (pathlib.Path(directory)/'../outside.sqlite').exists()
             alt=str(pathlib.Path(directory)/'alt.sqlite')
             sw=api('/system/database',{'kind':'sqlite','path':alt})
-            assert sw['database']=='sqlite' and sw['bootstrapped'] and sw['admin_password'], sw
-            assert sw['admin_password']=='env-smoke-pass-9', sw  # 空库重建沿用 .env 默认账密
+            assert sw['database']=='sqlite', sw
+            # .env 已配置管理员密码：空库沿用，不生成新密码、不回显凭据
+            assert sw['bootstrap_kind']=='env' and not sw['bootstrapped'] and sw['admin_password'] is None, sw
             for _ in range(30):
                 if not port_open(project['http_port']): break
                 time.sleep(.1)
@@ -269,7 +270,14 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             api('/projects',{'name':'alt-only','port':18441})
             # 切回默认库：项目与期望运行状态恢复，alt 库项目不在此库（会话全程未重建）
             sw2=api('/system/database',{'kind':'sqlite','path':''})
-            assert not sw2['bootstrapped'], sw2
+            assert sw2['bootstrap_kind']=='none' and not sw2['bootstrapped'], sw2
+            # .env 未配置密码：空库随机生成并回显凭据
+            envf=pathlib.Path(directory)/'.env'
+            envf.write_text('\n'.join(l for l in envf.read_text().splitlines() if not l.startswith('ADMIN_PASSWORD='))+'\n')
+            sw3=api('/system/database',{'kind':'sqlite','path':str(pathlib.Path(directory)/'gen.sqlite')})
+            assert sw3['bootstrap_kind']=='generated' and sw3['admin_password'], sw3
+            api('/system/database',{'kind':'sqlite','path':''})  # 复位到默认库
+            assert any(p['id']==pid for p in api('/projects')), '复位后应回到默认库'
             plist=api('/projects')
             assert any(p['id']==pid for p in plist) and not any(p['name']=='alt-only' for p in plist), plist
             for _ in range(30):

@@ -93,13 +93,22 @@ pub(super) async fn switch_database(
             ));
         }
     }
-    // 空库重建管理员：账号取 .env，缺省 admin/随机密码；凭据一律随响应返回供确认登录。
+    // 空库重建管理员：账号密码取 .env（ADMIN_USERNAME / ADMIN_PASSWORD）。
+    // bootstrap 状态：generated=.env 未配置密码随机生成（需回显保存）；
+    // env=沿用 .env 配置（无需回显）；none=目标库已有账号。
     let mut boot = None;
+    let mut bootstrap_kind = "none";
     let count: (i64,) = new_db.fetch_one("SELECT COUNT(*) FROM users", &[]).await?;
     if count.0 == 0 {
         let env = envfile::load(&a.dir);
         let username = env.get("ADMIN_USERNAME").cloned().unwrap_or("admin".into());
-        let password = env.get("ADMIN_PASSWORD").cloned().unwrap_or_else(secret);
+        let from_env = env.get("ADMIN_PASSWORD");
+        let password = from_env.cloned().unwrap_or_else(secret);
+        bootstrap_kind = if from_env.is_none() {
+            "generated"
+        } else {
+            "env"
+        };
         let hash = Argon2::default()
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
@@ -114,7 +123,9 @@ pub(super) async fn switch_database(
             &a.dir.join("bootstrap/admin.txt"),
             format!("username: {username}\npassword: {password}\n").as_bytes(),
         )?;
-        boot = Some((username, password));
+        if from_env.is_none() {
+            boot = Some((username, password));
+        }
     }
     // 换库：写锁瞬时持有；旧库在锁外优雅关闭。
     let old = std::mem::replace(&mut *a.db.write().await, new_db);
@@ -141,6 +152,7 @@ pub(super) async fn switch_database(
         "database":backend.name(),
         "target":display_target(&selection, &a.dir),
         "bootstrapped":boot.is_some(),
+        "bootstrap_kind":bootstrap_kind,
         "admin_username":boot.as_ref().map(|b| b.0.clone()),
         "admin_password":boot.map(|b| b.1),
         "locked":a.database_locked,
