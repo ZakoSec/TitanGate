@@ -68,7 +68,7 @@ Server rendered element contains fewer child nodes than client vdom.`),hs())),s(
         </div>
       </div>
       <div class="ph-actions">
-        <label class="switch" title="解密 HTTPS 需要客户端先导入并信任网关根证书（右上角「CA 证书」）">
+        <label class="switch" :class="{on: project.mitm}" title="解密 HTTPS 需要客户端先导入并信任网关根证书（右上角「CA 证书」）">
           <input type="checkbox" :checked="project.mitm" @change="$emit('set-mitm', $event.target.checked)">
           <span class="sw-track"><span class="sw-dot"></span></span>
           <span class="sw-text">HTTPS 解密</span>

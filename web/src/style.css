@@ -217,6 +217,15 @@ option { background: var(--panel2); color: var(--txt); }
 .run-badge.on { color: var(--acc); border-color: rgba(82, 196, 26, .4); background: var(--accbg); }
 .run-badge.off { color: var(--mut); border-color: var(--line2); background: var(--panel2); }
 .ph-actions { display: flex; align-items: center; gap: 8px; }
+/* 页头操作区：按钮与开关统一为 32px 高的胶囊样式 */
+.ph-actions .btn { height: 32px; padding: 0 14px; }
+.ph-actions .switch {
+  height: 32px; padding: 0 12px; border: 1px solid var(--line2); border-radius: 6px;
+  background: var(--panel2); transition: border-color .2s, background .2s;
+}
+.ph-actions .switch:hover { border-color: #454a58; background: var(--panel3); }
+.ph-actions .switch.on { border-color: rgba(82, 196, 26, .45); background: var(--accbg); }
+.ph-actions .sw-text { font-size: 13px; color: var(--txt); }
 
 /* 工具栏：紧贴标题行下方（同一卡片内），左右两组独立换行，控件统一高度 */
 .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid var(--line); }
