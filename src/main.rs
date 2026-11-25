@@ -801,6 +801,7 @@ async fn ws_events(
                 json!({"type":"hello","project":id}).to_string().into(),
             ))
             .await;
+        eprintln!("流量页 WebSocket 已连接（项目 {id}）");
         let mut rx = rx;
         loop {
             tokio::select! {
@@ -825,6 +826,7 @@ async fn ws_events(
                 },
             }
         }
+        eprintln!("流量页 WebSocket 已断开（项目 {id}）");
     }))
 }
 async fn start(State(a): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
