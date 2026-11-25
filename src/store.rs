@@ -1,0 +1,369 @@
+// 双数据库存储层：SQLite 与 PostgreSQL。
+// 全代码库 SQL 统一使用 `?` 占位符风格且字面量中不出现问号，PG 路径在执行前
+// 统一改写为 $n；调用方不感知方言，仅稳定游标列由 Backend::seq_col 区分。
+use super::*;
+use sqlx::{
+    postgres::{PgArguments, PgPoolOptions, PgRow},
+    query::Query,
+    sqlite::{
+        SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+    },
+    FromRow, PgPool, Postgres, Row, Sqlite, SqlitePool,
+};
+use std::str::FromStr;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Backend {
+    Sqlite,
+    Postgres,
+}
+
+impl Backend {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Backend::Sqlite => "sqlite",
+            Backend::Postgres => "postgres",
+        }
+    }
+    // 稳定游标列：SQLite 用内建 rowid；PostgreSQL 用基线建表中的自增 seq。
+    pub(super) fn seq_col(self) -> &'static str {
+        match self {
+            Backend::Sqlite => "rowid",
+            Backend::Postgres => "seq",
+        }
+    }
+}
+
+/// 查询参数值：覆盖当前全部用到的三种形态。
+#[derive(Clone)]
+pub(super) enum Val {
+    S(String),
+    I(i64),
+    OptS(Option<String>),
+}
+
+impl Val {
+    pub(super) fn s(v: impl Into<String>) -> Val {
+        Val::S(v.into())
+    }
+    pub(super) fn i(v: i64) -> Val {
+        Val::I(v)
+    }
+    fn bind_sqlite<'q>(
+        &'q self,
+        q: Query<'q, Sqlite, SqliteArguments<'q>>,
+    ) -> Query<'q, Sqlite, SqliteArguments<'q>> {
+        match self {
+            Val::S(v) => q.bind(v),
+            Val::I(v) => q.bind(*v),
+            Val::OptS(v) => q.bind(v),
+        }
+    }
+    fn bind_pg<'q>(
+        &'q self,
+        q: Query<'q, Postgres, PgArguments>,
+    ) -> Query<'q, Postgres, PgArguments> {
+        match self {
+            Val::S(v) => q.bind(v),
+            Val::I(v) => q.bind(*v),
+            Val::OptS(v) => q.bind(v),
+        }
+    }
+}
+
+pub(super) enum Db {
+    Sqlite(SqlitePool),
+    Pg(PgPool),
+}
+
+impl Db {
+    // 约定：SQL 字面量中不出现 '?'，问号均为占位符（全代码库受此约束）。
+    fn pg_sql(sql: &str) -> String {
+        let mut out = String::with_capacity(sql.len() + 8);
+        let mut n = 0usize;
+        for c in sql.chars() {
+            if c == '?' {
+                n += 1;
+                out.push('$');
+                out.push_str(&n.to_string());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+    pub(super) async fn execute(&self, sql: &str, args: &[Val]) -> Result<()> {
+        match self {
+            Db::Sqlite(p) => {
+                let mut q = sqlx::query::<Sqlite>(sql);
+                for a in args {
+                    q = a.bind_sqlite(q);
+                }
+                q.execute(p).await?;
+            }
+            Db::Pg(p) => {
+                let full = Self::pg_sql(sql);
+                let mut q = sqlx::query::<Postgres>(&full);
+                for a in args {
+                    q = a.bind_pg(q);
+                }
+                q.execute(p).await?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) async fn fetch_one<T>(&self, sql: &str, args: &[Val]) -> Result<T>
+    where
+        T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,
+    {
+        Ok(match self {
+            Db::Sqlite(p) => {
+                let mut q = sqlx::query::<Sqlite>(sql);
+                for a in args {
+                    q = a.bind_sqlite(q);
+                }
+                T::from_row(&q.fetch_one(p).await?)?
+            }
+            Db::Pg(p) => {
+                let full = Self::pg_sql(sql);
+                let mut q = sqlx::query::<Postgres>(&full);
+                for a in args {
+                    q = a.bind_pg(q);
+                }
+                T::from_row(&q.fetch_one(p).await?)?
+            }
+        })
+    }
+    pub(super) async fn fetch_optional<T>(&self, sql: &str, args: &[Val]) -> Result<Option<T>>
+    where
+        T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,
+    {
+        Ok(match self {
+            Db::Sqlite(p) => {
+                let mut q = sqlx::query::<Sqlite>(sql);
+                for a in args {
+                    q = a.bind_sqlite(q);
+                }
+                match q.fetch_optional(p).await? {
+                    Some(r) => Some(T::from_row(&r)?),
+                    None => None,
+                }
+            }
+            Db::Pg(p) => {
+                let full = Self::pg_sql(sql);
+                let mut q = sqlx::query::<Postgres>(&full);
+                for a in args {
+                    q = a.bind_pg(q);
+                }
+                match q.fetch_optional(p).await? {
+                    Some(r) => Some(T::from_row(&r)?),
+                    None => None,
+                }
+            }
+        })
+    }
+    pub(super) async fn fetch_all<T>(&self, sql: &str, args: &[Val]) -> Result<Vec<T>>
+    where
+        T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,
+    {
+        Ok(match self {
+            Db::Sqlite(p) => {
+                let mut q = sqlx::query::<Sqlite>(sql);
+                for a in args {
+                    q = a.bind_sqlite(q);
+                }
+                q.fetch_all(p)
+                    .await?
+                    .iter()
+                    .map(T::from_row)
+                    .collect::<sqlx::Result<Vec<_>>>()?
+            }
+            Db::Pg(p) => {
+                let full = Self::pg_sql(sql);
+                let mut q = sqlx::query::<Postgres>(&full);
+                for a in args {
+                    q = a.bind_pg(q);
+                }
+                q.fetch_all(p)
+                    .await?
+                    .iter()
+                    .map(T::from_row)
+                    .collect::<sqlx::Result<Vec<_>>>()?
+            }
+        })
+    }
+}
+
+/// 行结构体：按列名取值，两种后端共用一套定义与取值逻辑。
+macro_rules! dual_row {
+    ($t:ident { $($f:ident : $ty:ty),+ $(,)? }) => {
+        impl<'r> FromRow<'r, SqliteRow> for $t {
+            fn from_row(r: &'r SqliteRow) -> sqlx::Result<Self> {
+                Ok(Self { $($f: r.try_get(stringify!($f))?),+ })
+            }
+        }
+        impl<'r> FromRow<'r, PgRow> for $t {
+            fn from_row(r: &'r PgRow) -> sqlx::Result<Self> {
+                Ok(Self { $($f: r.try_get(stringify!($f))?),+ })
+            }
+        }
+    };
+}
+
+pub(super) struct ProjectRow {
+    #[allow(dead_code)]
+    pub(super) owner: String,
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) description: String,
+    pub(super) http_port: i64,
+    pub(super) socks_port: i64,
+    pub(super) username: String,
+    pub(super) password: String,
+    pub(super) mitm: i64,
+    pub(super) bind_addr: Option<String>,
+}
+pub(super) struct FlowRow {
+    pub(super) state: String,
+    pub(super) id: String,
+    pub(super) created_at: i64,
+    pub(super) method: String,
+    pub(super) url: String,
+    pub(super) status: i64,
+    pub(super) duration_ms: i64,
+    pub(super) error: String,
+    pub(super) truncated: i64,
+}
+pub(super) struct ReplayRow {
+    pub(super) method: String,
+    pub(super) state: String,
+    pub(super) truncated: i64,
+}
+
+dual_row!(ProjectRow { id: String, owner: String, name: String, description: String, http_port: i64, socks_port: i64, username: String, password: String, mitm: i64, bind_addr: Option<String> });
+dual_row!(FlowRow {
+    state: String,
+    id: String,
+    created_at: i64,
+    method: String,
+    url: String,
+    status: i64,
+    duration_ms: i64,
+    error: String,
+    truncated: i64
+});
+dual_row!(ReplayRow {
+    method: String,
+    state: String,
+    truncated: i64
+});
+
+pub(super) fn flow_json(r: &FlowRow) -> Value {
+    json!({"state":r.state,"id":r.id,"created_at":r.created_at,"method":r.method,"url":r.url,"status":r.status,"duration_ms":r.duration_ms,"error":r.error,"truncated":r.truncated!=0})
+}
+
+// 数据库选择：postgres:// 走 PostgreSQL；sqlite: 走连接串；其余按 SQLite 文件路径；
+// 空值使用数据目录内默认库。连接失败直接报错，不自动切换数据库。
+pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Result<(Db, Backend)> {
+    let target = database.trim();
+    if target.starts_with("postgres://") || target.starts_with("postgresql://") {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(target)
+            .await
+            .context(
+                "PostgreSQL 连接失败：请检查 --database 地址与凭据，服务不会自动回退 SQLite",
+            )?;
+        return Ok((Db::Pg(pool), Backend::Postgres));
+    }
+    let options = if target.starts_with("sqlite:") {
+        SqliteConnectOptions::from_str(target).context("SQLite 连接串无效")?
+    } else {
+        let path = if target.is_empty() {
+            data_dir.join("db/titangate.sqlite")
+        } else {
+            std::path::PathBuf::from(target)
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        SqliteConnectOptions::new().filename(path)
+    }
+    .create_if_missing(true)
+    .journal_mode(SqliteJournalMode::Wal)
+    .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .context("SQLite 连接失败：请检查 --database 路径")?;
+    Ok((Db::Sqlite(pool), Backend::Sqlite))
+}
+
+/// 版本 1 为基线，等价于旧版「启动时 CREATE TABLE IF NOT EXISTS + PRAGMA 补列」的结果。
+/// 整数列在 PostgreSQL 侧统一使用 BIGINT（代码按 i64 读取）；seq 为历史游标列。
+const SQLITE_BASELINE: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,username TEXT NOT NULL,expires INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port INTEGER UNIQUE NOT NULL,socks_port INTEGER UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired INTEGER NOT NULL DEFAULT 0,mitm INTEGER NOT NULL DEFAULT 1,bind_addr TEXT)",
+    "CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,project TEXT NOT NULL,created_at INTEGER NOT NULL,method TEXT NOT NULL,url TEXT NOT NULL,status INTEGER NOT NULL,duration_ms INTEGER NOT NULL,error TEXT NOT NULL,truncated INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'completed',wrapped INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS flows_project_time ON flows(project,created_at DESC,id DESC)",
+];
+const PG_BASELINE: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,username TEXT NOT NULL,expires BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,seq BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port BIGINT UNIQUE NOT NULL,socks_port BIGINT UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired BIGINT NOT NULL DEFAULT 0,mitm BIGINT NOT NULL DEFAULT 1,bind_addr TEXT)",
+    "CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,seq BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,project TEXT NOT NULL,created_at BIGINT NOT NULL,method TEXT NOT NULL,url TEXT NOT NULL,status BIGINT NOT NULL,duration_ms BIGINT NOT NULL,error TEXT NOT NULL,truncated BIGINT NOT NULL,state TEXT NOT NULL DEFAULT 'completed',wrapped BIGINT NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS flows_project_time ON flows(project,created_at DESC,id DESC)",
+    "CREATE INDEX IF NOT EXISTS flows_project_cursor ON flows(project,created_at DESC,seq DESC)",
+];
+const MIGRATIONS: &[(i64, &[&str], &[&str])] = &[(1, SQLITE_BASELINE, PG_BASELINE)];
+
+pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations(version BIGINT PRIMARY KEY,applied_at BIGINT NOT NULL)",
+        &[],
+    )
+    .await?;
+    // 旧版 SQLite 库无迁移表：检测到既有业务表且无迁移记录时补记基线版本，
+    // 避免把已建库误判为全新库；全新库从版本 1 起正常执行。
+    if backend == Backend::Sqlite {
+        let has_tables: Option<(i64,)> = db
+            .fetch_optional(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flows'",
+                &[],
+            )
+            .await?;
+        let applied: (i64,) = db
+            .fetch_one("SELECT COUNT(*) FROM schema_migrations", &[])
+            .await?;
+        if has_tables.is_some() && applied.0 == 0 {
+            db.execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?)",
+                &[Val::i(now())],
+            )
+            .await?;
+        }
+    }
+    let done: Vec<(i64,)> = db
+        .fetch_all("SELECT version FROM schema_migrations", &[])
+        .await?;
+    let done: std::collections::HashSet<i64> = done.into_iter().map(|r| r.0).collect();
+    for &(version, sqlite_script, pg_script) in MIGRATIONS {
+        if done.contains(&version) {
+            continue;
+        }
+        for stmt in match backend {
+            Backend::Sqlite => sqlite_script,
+            Backend::Postgres => pg_script,
+        } {
+            db.execute(stmt, &[]).await?;
+        }
+        db.execute(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)",
+            &[Val::i(version), Val::i(now())],
+        )
+        .await?;
+    }
+    Ok(())
+}

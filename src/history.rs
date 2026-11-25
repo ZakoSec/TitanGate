@@ -1,6 +1,5 @@
 use super::*;
 use axum::extract::Query;
-use sqlx::{QueryBuilder, Sqlite};
 
 #[derive(Deserialize, Default)]
 pub(super) struct Filter {
@@ -18,42 +17,62 @@ pub(super) struct Filter {
     page: Option<i64>,
     limit: Option<i64>,
 }
-fn where_clause<'a>(b: &mut QueryBuilder<'a, Sqlite>, id: &'a str, f: &'a Filter, snapshot: i64) {
-    b.push(" WHERE wrapped=0 AND project=")
-        .push_bind(id)
-        .push(" AND rowid<=")
-        .push_bind(snapshot);
+// 拼接过滤条件：SQL 与参数按相同顺序推进；游标列按后端取 rowid（SQLite）或 seq（PostgreSQL）。
+fn push_filters(
+    sql: &mut String,
+    args: &mut Vec<Val>,
+    backend: Backend,
+    id: &str,
+    f: &Filter,
+    snapshot: i64,
+) {
+    sql.push_str(" WHERE wrapped=0 AND project=? AND ");
+    sql.push_str(backend.seq_col());
+    sql.push_str("<=?");
+    args.push(Val::s(id));
+    args.push(Val::i(snapshot));
     if !f.q.trim().is_empty() {
-        b.push(" AND (instr(lower(url),lower(")
-            .push_bind(f.q.trim())
-            .push("))>0 OR instr(lower(error),lower(")
-            .push_bind(f.q.trim())
-            .push("))>0)");
+        let needle = f.q.trim();
+        let search = match backend {
+            Backend::Sqlite => {
+                " AND (instr(lower(url),lower(?))>0 OR instr(lower(error),lower(?))>0)"
+            }
+            Backend::Postgres => {
+                " AND (strpos(lower(url),lower(?))>0 OR strpos(lower(error),lower(?))>0)"
+            }
+        };
+        sql.push_str(search);
+        args.push(Val::s(needle));
+        args.push(Val::s(needle));
     }
     if !f.method.is_empty() {
-        b.push(" AND method=").push_bind(&f.method);
+        sql.push_str(" AND method=?");
+        args.push(Val::s(&f.method));
     }
     if !f.state.is_empty() {
-        b.push(" AND state=").push_bind(&f.state);
+        sql.push_str(" AND state=?");
+        args.push(Val::s(&f.state));
     }
     if let Ok(status) = f.status.parse::<i64>() {
-        b.push(" AND status=").push_bind(status);
+        sql.push_str(" AND status=?");
+        args.push(Val::i(status));
     } else if let Some(class) = f
         .status
         .strip_suffix("xx")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| (1..=5).contains(n))
     {
-        b.push(" AND status>=")
-            .push_bind(class * 100)
-            .push(" AND status<")
-            .push_bind((class + 1) * 100);
+        sql.push_str(" AND status>=? AND status<?");
+        args.push(Val::i(class * 100));
+        args.push(Val::i((class + 1) * 100));
     }
     if let Some(t) = f.from {
-        b.push(" AND created_at>=").push_bind(t);
+        sql.push_str(" AND created_at>=?");
+        args.push(Val::i(t));
     }
     if let Some(t) = f.to {
-        b.push(" AND created_at<=").push_bind(t);
+        sql.push_str(" AND created_at<=?");
+        args.push(Val::i(t));
     }
 }
 pub(super) async fn history(
@@ -68,25 +87,38 @@ pub(super) async fn history(
     }
     let page = f.page.unwrap_or(1).clamp(1, 1_000_000);
     let limit = f.limit.unwrap_or(50).clamp(1, 200);
-    let max: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(rowid),0) FROM flows WHERE project=?")
-        .bind(&id)
-        .fetch_one(&a.db)
+    let seq = a.backend.seq_col();
+    let max: (i64,) =
+        a.db.fetch_one(
+            &format!("SELECT COALESCE(MAX({seq}),0) FROM flows WHERE project=?"),
+            &[Val::s(&id)],
+        )
         .await?;
     let snapshot = f.snapshot.unwrap_or(max.0).min(max.0).max(0);
-    let mut count = QueryBuilder::new("SELECT COUNT(*) FROM flows");
-    where_clause(&mut count, &id, &f, snapshot);
-    let total: (i64,) = count.build_query_as().fetch_one(&a.db).await?;
-    let mut query = QueryBuilder::new("SELECT * FROM flows");
-    where_clause(&mut query, &id, &f, snapshot);
-    query
-        .push(" ORDER BY created_at DESC,rowid DESC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind((page - 1) * limit);
-    let rows = query.build().fetch_all(&a.db).await?;
-    let stats=sqlx::query("SELECT COUNT(*) AS total,COALESCE(SUM(state IN ('connecting','active')),0) AS active,COALESCE(SUM(error<>'' OR status>=400),0) AS errors FROM flows WHERE project=? AND wrapped=0").bind(&id).fetch_one(&a.db).await?;
+    let mut where_sql = String::new();
+    let mut args = Vec::new();
+    push_filters(&mut where_sql, &mut args, a.backend, &id, &f, snapshot);
+    let total: (i64,) =
+        a.db.fetch_one(&format!("SELECT COUNT(*) FROM flows{where_sql}"), &args)
+            .await?;
+    let mut query_args = args.clone();
+    query_args.push(Val::i(limit));
+    query_args.push(Val::i((page - 1) * limit));
+    let rows: Vec<FlowRow> = a
+        .db
+        .fetch_all(
+            &format!("SELECT * FROM flows{where_sql} ORDER BY created_at DESC,{seq} DESC LIMIT ? OFFSET ?"),
+            &query_args,
+        )
+        .await?;
+    // 状态聚合按方言改写：SQLite 可对布尔表达式直接求和，PostgreSQL 需 CASE。
+    let stats_sql = match a.backend {
+        Backend::Sqlite => "SELECT COUNT(*) AS total,COALESCE(SUM(state IN ('connecting','active')),0) AS active,COALESCE(SUM(error<>'' OR status>=400),0) AS errors FROM flows WHERE project=? AND wrapped=0",
+        Backend::Postgres => "SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN state IN ('connecting','active') THEN 1 ELSE 0 END),0) AS active,COALESCE(SUM(CASE WHEN error<>'' OR status>=400 THEN 1 ELSE 0 END),0) AS errors FROM flows WHERE project=? AND wrapped=0",
+    };
+    let stats: (i64, i64, i64) = a.db.fetch_one(stats_sql, &[Val::s(&id)]).await?;
     Ok(Json(
-        json!({"items":rows.iter().map(flow_json).collect::<Vec<_>>(),"total":total.0,"page":page,"limit":limit,"snapshot":snapshot,"stats":{"total":stats.get::<i64,_>("total"),"active":stats.get::<i64,_>("active"),"errors":stats.get::<i64,_>("errors")}}),
+        json!({"items":rows.iter().map(flow_json).collect::<Vec<_>>(),"total":total.0,"page":page,"limit":limit,"snapshot":snapshot,"stats":{"total":stats.0,"active":stats.1,"errors":stats.2}}),
     ))
 }
 #[derive(Deserialize)]
@@ -128,17 +160,17 @@ pub(super) async fn replay(
     Json(input): Json<ReplayInput>,
 ) -> ApiResult {
     owned(&a, &h, &id).await?;
-    let source_row =
-        sqlx::query("SELECT method,state,truncated FROM flows WHERE project=? AND id=?")
-            .bind(&id)
-            .bind(&source)
-            .fetch_optional(&a.db)
-            .await?
-            .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
-    let method: String = source_row.get("method");
+    let source_row: ReplayRow =
+        a.db.fetch_optional(
+            "SELECT method,state,truncated FROM flows WHERE project=? AND id=?",
+            &[Val::s(&id), Val::s(&source)],
+        )
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
+    let method: String = source_row.method;
     if matches!(method.as_str(), "CONNECT" | "SOCKS5")
-        || source_row.get::<String, _>("state") != "completed"
-        || source_row.get::<i64, _>("truncated") != 0
+        || source_row.state != "completed"
+        || source_row.truncated != 0
     {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
@@ -267,7 +299,11 @@ pub(super) async fn replay(
     )
     .await
     .map_err(anyhow::Error::from)?;
-    sqlx::query("INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state) VALUES(?,?,?,?,?,?,?,?,?,'completed')").bind(&flow).bind(&id).bind(now()).bind(verb.as_str()).bind(url.as_str()).bind(status as i64).bind(began.elapsed().as_millis() as i64).bind(&error).bind(truncated as i64).execute(&a.db).await?;
+    a.db.execute(
+        "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state) VALUES(?,?,?,?,?,?,?,?,?,'completed')",
+        &[Val::s(&flow), Val::s(&id), Val::i(now()), Val::s(verb.as_str()), Val::s(url.as_str()), Val::i(status as i64), Val::i(began.elapsed().as_millis() as i64), Val::s(&error), Val::i(truncated as i64)],
+    )
+    .await?;
     let _ = a.hub.send((
         id.clone(),
         json!({"id":flow,"created_at":now(),"method":verb.as_str(),"url":url.as_str(),"status":status,"duration_ms":began.elapsed().as_millis() as i64,"error":error,"truncated":truncated,"state":"completed"}),

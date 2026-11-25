@@ -58,7 +58,11 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
     proc = None
     def launch():
         global proc
-        proc=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21488','--data-dir',directory],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        # TITANGATE_TEST_DATABASE 指向 postgres:// 时，同一套用例改跑 PostgreSQL 模式。
+        extra=[]
+        db=os.environ.get('TITANGATE_TEST_DATABASE')
+        if db: extra+=['--database',db]
+        proc=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21488','--data-dir',directory,*extra],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         for _ in range(100):
             try:
                 urllib.request.urlopen('http://127.0.0.1:21488/health',timeout=1); return

@@ -13,28 +13,26 @@ pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
     if runs.contains_key(id) {
         return Ok(());
     }
-    let r = sqlx::query("SELECT * FROM projects WHERE id=?")
-        .bind(id)
-        .fetch_one(&a.db)
-        .await?;
+    let r: ProjectRow =
+        a.db.fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(id)])
+            .await?;
     // 项目级监听地址优先（bind_addr），留空跟随全局 --proxy-bind。
     let bind = r
-        .try_get::<String, _>("bind_addr")
-        .ok()
-        .map(|s| s.trim().to_string())
+        .bind_addr
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
         .unwrap_or_else(|| a.bind.clone());
-    let http = TcpListener::bind((bind.as_str(), r.get::<i64, _>("http_port") as u16)).await?;
+    let http = TcpListener::bind((bind.as_str(), r.http_port as u16)).await?;
     let p = Proxy {
         app: a.clone(),
         project: id.into(),
-        username: r.get("username"),
-        password: decrypt(&a, &r.get::<String, _>("password"))?,
-        mitm: r.get::<i64, _>("mitm") != 0,
+        username: r.username,
+        password: decrypt(&a, &r.password)?,
+        mitm: r.mitm != 0,
     };
-    sqlx::query("UPDATE projects SET desired=1 WHERE id=?")
-        .bind(id)
-        .execute(&a.db)
+    a.db.execute("UPDATE projects SET desired=1 WHERE id=?", &[Val::s(id)])
         .await?;
     let p1 = p.clone();
     let t1 = tokio::spawn(async move {
@@ -81,20 +79,10 @@ async fn save_record(
         )
         .await?;
         tokio::fs::rename(path.with_extension("tmp"), &path).await?;
-        sqlx::query("INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state")
-            .bind(id)
-            .bind(&p.project)
-            .bind(now())
-            .bind(method)
-            .bind(url)
-            .bind(status as i64)
-            .bind(elapsed as i64)
-            .bind(error)
-            .bind(truncated as i64)
-            .bind(state)
-            .bind(wrapped as i64)
-            .execute(&p.app.db)
-            .await?;
+        p.app.db.execute(
+            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state",
+            &[Val::s(id), Val::s(&p.project), Val::i(now()), Val::s(method), Val::s(url), Val::i(status as i64), Val::i(elapsed as i64), Val::s(error), Val::i(truncated as i64), Val::s(state), Val::i(wrapped as i64)],
+        ).await?;
         Ok(())
     }
     .await;
