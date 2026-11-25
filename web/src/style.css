@@ -153,10 +153,13 @@ option { background: var(--panel2); color: var(--txt); }
 .brand .logo { color: var(--acc); font-size: 20px; }
 .brand b { font-size: 16px; letter-spacing: .5px; }
 .tagline { color: var(--mut); font-size: 12px; }
-.tb-user { display: flex; align-items: center; }
+/* 顶栏用户区：CA 按钮 / 用户名 / 退出 与页头操作区同为 32px 统一控件 */
+.tb-user { display: flex; align-items: center; gap: 8px; }
+.tb-user .btn { height: 32px; padding: 0 14px; }
 .uchip {
-  color: var(--txt2); background: var(--panel2); border: 1px solid var(--line2);
-  padding: 4px 12px; border-radius: 999px; font-size: 12px; margin-right: 8px;
+  height: 32px; display: inline-flex; align-items: center; padding: 0 14px;
+  border-radius: 6px; background: var(--panel2); border: 1px solid var(--line2);
+  color: var(--txt2); font-size: 13px;
 }
 
 /* ---------- 布局 ---------- */

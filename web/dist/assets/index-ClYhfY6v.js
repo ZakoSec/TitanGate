@@ -269,7 +269,7 @@ Server rendered element contains fewer child nodes than client vdom.`),hs())),s(
         <button class="btn sm ghost side-toggle" @click="toggleSide" :title="sideMini ? '展开项目栏' : '收起项目栏'">{{sideMini ? '»' : '«'}}</button>
         <span class="logo">◈</span><b>TitanGate</b><span class="tagline">渗透测试流量代理网关</span>
       </div>
-      <div class="tb-user"><button class="btn sm ghost" @click="openCa">🛡 CA 证书</button><span class="uchip">◍ {{user.username}}</span><button class="btn sm ghost" @click="logout">退出</button></div>
+      <div class="tb-user"><button class="btn ghost" @click="openCa">🛡 CA 证书</button><span class="uchip">◍ {{user.username}}</span><button class="btn ghost" @click="logout">退出</button></div>
     </header>
     <div class="shell">
       <aside class="side" :class="{mini: sideMini}">
