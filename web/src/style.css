@@ -245,6 +245,11 @@ option { background: var(--panel2); color: var(--txt); }
 .toolbar select { width: auto; height: 30px; font-size: 12px; padding: 0 26px 0 9px; }
 .toolbar .btn.sm { height: 30px; }
 .chip { font-size: 11px; color: var(--mut); background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+/* 实时推送连接状态指示 */
+.live-ind { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--dim); white-space: nowrap; }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: #555a63; }
+.live-ind.on { color: var(--acc); }
+.live-ind.on .live-dot { background: var(--acc); box-shadow: 0 0 6px rgba(82, 196, 26, .8); animation: pulse 2s infinite; }
 .chip b { color: var(--txt); font-family: var(--mono); margin-left: 2px; }
 .chip.c-blue b { color: var(--blue); }
 .chip.c-red b { color: var(--red2); }

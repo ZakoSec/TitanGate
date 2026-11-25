@@ -50,6 +50,7 @@ export const FlowView = {
         <button v-if="hasFilter" class="btn sm ghost" @click="clearFilters">✕ 清除筛选</button>
       </div>
       <div class="tb-right">
+        <span class="live-ind" :class="{on: live}" :title="live ? '实时推送已连接，新流量自动出现' : '实时推送未连接，正在自动重连；可点「⟳ 刷新」手动拉取'"><span class="live-dot"></span>{{live ? '实时' : '离线'}}</span>
         <span class="chip">全部 <b>{{stats.total}}</b></span>
         <span class="chip c-blue">进行中 <b>{{stats.active}}</b></span>
         <span class="chip c-red">异常 <b>{{stats.errors}}</b></span>
@@ -305,32 +306,46 @@ export const FlowView = {
     }
     function onKey(e) { if (e.key === 'Escape') { rp.value.open = false; conn.value.open = false; } }
     // WebSocket 实时刷新：服务端推送流量事件，前端合并突发后拉取一次；
-    // 断线按指数退避重连，翻页/暂停/后台标签时忽略事件。
+    // 断线按指数退避重连；暂停/翻页时忽略事件；标签页切回时补拉一次。
+    const live = ref(false);
     let ws = null, wsAlive = false, wsRetry = null, wsDelay = 1000, pendingLoad = null;
+    function wantLive() {
+      return auto.value && page.value === 1 && !document.hidden;
+    }
+    function scheduleLoad() {
+      // 请求在飞也不丢事件：250ms 后再拉，reqId 保护下并发安全。
+      if (pendingLoad) return;
+      pendingLoad = setTimeout(() => { pendingLoad = null; load(); }, 250);
+    }
     function connectWs() {
       if (!wsAlive) return;
       try {
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
         ws = new WebSocket(proto + '://' + location.host + '/api/projects/' + props.project.id + '/ws');
       } catch { scheduleReconnect(); return; }
-      ws.onopen = () => { wsDelay = 1000; };
+      ws.onopen = () => { wsDelay = 1000; live.value = true; };
+      ws.onclose = () => { live.value = false; scheduleReconnect(); };
+      ws.onerror = () => { live.value = false; };
       ws.onmessage = () => {
-        if (!auto.value || document.hidden || page.value !== 1 || loading.value || pendingLoad) return;
-        pendingLoad = setTimeout(() => { pendingLoad = null; load(); }, 250);
+        if (!wantLive()) return;
+        scheduleLoad();
       };
-      ws.onclose = () => scheduleReconnect();
-      ws.onerror = () => {};
     }
     function scheduleReconnect() {
       if (!wsAlive || wsRetry) return;
       wsRetry = setTimeout(() => { wsRetry = null; connectWs(); }, wsDelay);
       wsDelay = Math.min(wsDelay * 2, 15000);
     }
+    function onVisibility() {
+      // 切回标签页时补拉，避免后台期间错过的推送造成「看起来没刷新」。
+      if (!document.hidden && wantLive()) scheduleLoad();
+    }
     onMounted(() => {
       load();
       wsAlive = true;
       connectWs();
       window.addEventListener('keydown', onKey);
+      document.addEventListener('visibilitychange', onVisibility);
     });
     onUnmounted(() => {
       wsAlive = false;
@@ -339,8 +354,10 @@ export const FlowView = {
       clearTimeout(pendingLoad);
       clearTimeout(debounce);
       window.removeEventListener('keydown', onKey);
+      document.removeEventListener('visibilitychange', onVisibility);
     });
     return {
+      live,
       items, total, stats, page, pages, limit, q, fMethod, fStatus, fState, auto, loading, alertMsg, hasFilter,
       detail, detailLoading, tab, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
       credUser: computed(() => httpC.value.user), credPass: computed(() => httpC.value.pass),
