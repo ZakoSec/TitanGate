@@ -195,7 +195,8 @@ impl QParser {
         Some(QTerm::Any(t))
     }
 }
-// 条件片段：字段值以 lower() 传入或本身已小写入库；instr/strpos 按后端选择。
+// 条件片段：关键词在 Rust 侧做全 Unicode 小写后绑定（SQLite 的 SQL lower() 仅覆盖 ASCII，
+// 直接 lower(?) 会让非 ASCII 检索词在两种后端结果不一致）；instr/strpos 按后端选择。
 fn push_contains(
     field: &str,
     needle: &str,
@@ -204,10 +205,10 @@ fn push_contains(
     backend: Backend,
 ) {
     match backend {
-        Backend::Sqlite => sql.push_str(&format!("(instr({field},lower(?))>0)")),
-        Backend::Postgres => sql.push_str(&format!("(strpos({field},lower(?))>0)")),
+        Backend::Sqlite => sql.push_str(&format!("(instr({field},?)>0)")),
+        Backend::Postgres => sql.push_str(&format!("(strpos({field},?)>0)")),
     }
-    args.push(Val::s(needle));
+    args.push(Val::s(needle.to_lowercase()));
 }
 fn render_term(t: &QTerm, sql: &mut String, args: &mut Vec<Val>, backend: Backend) {
     match t {

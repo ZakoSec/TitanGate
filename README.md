@@ -37,7 +37,7 @@ cargo build --release --locked
 ./target/release/titangate --database /var/lib/titangate/titangate.sqlite
 ```
 
-两种模式共用一套版本化迁移（`schema_migrations` 表，SQLite/PostgreSQL 脚本分开维护）；旧版本升级时自动识别既有 SQLite 库并补记基线版本，账号、项目与凭据不受影响。PostgreSQL 模式下抓包正文、主密钥与 CA 仍保存在 `--data-dir`，请一并纳入备份。`/health` 接口返回当前使用的数据库类型。
+两种模式共用一套版本化迁移（`schema_migrations` 表，SQLite/PostgreSQL 脚本分开维护，迁移幂等、中断后可安全重跑）；旧版本升级时自动识别既有 SQLite 库，补齐缺列后记录基线版本，账号、项目与凭据不受影响。PostgreSQL 模式下抓包正文、主密钥与 CA 仍保存在 `--data-dir`，请一并纳入备份。**当前设计为单实例运行**：正文与密钥在本地数据目录，多进程不应共享同一数据库（共享会导致状态互相覆盖、凭据无法解密）。`/health` 接口返回当前使用的数据库类型。
 
 每个项目占用一个持久端口，同时服务 HTTP/HTTPS 代理与 SOCKS5（首字节嗅探分流），默认从 18080–18099 自动分配，创建时也可自定义端口、用户名与密码。默认可自动分配 20 个项目，自定义端口不受此限。创建后点击启动，复制含认证的代理地址供工具使用。停止会关闭监听和活动连接，应用重启会恢复期望运行的项目。从旧版本升级时，原有项目独立的 SOCKS5 端口不再监听，请改用其 HTTP 端口接入 SOCKS5。
 

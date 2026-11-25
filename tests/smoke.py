@@ -1,5 +1,5 @@
 """End-to-end smoke test; runs only local fixture servers and disposable data."""
-import base64, http.cookiejar, http.server, json, os, pathlib, socket, ssl, struct, subprocess, tempfile, threading, time, urllib.request, urllib.error
+import base64, http.cookiejar, http.server, json, os, pathlib, shutil, socket, sqlite3, ssl, struct, subprocess, tempfile, threading, time, urllib.request, urllib.error
 
 # 自签测试证书（含 127.0.0.1 SAN，有效期至 2046），仅用于本地 HTTPS 夹具，验证 MITM 链路。
 CERT = '-----BEGIN CERTIFICATE-----\nMIIBmTCCAT+gAwIBAgIULN+3WaZurgb2vHxvdV/sYSXEq34wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEyNDE2MzYxM1oXDTQ2MTExOTE2\nMzYxM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEFNSoHzOn21QVzn76V09vyCpiHlASV9ytYr0RpONuvRbTFJsO/ZoZ0B8o\nnPrdHdiaJ5e6vJFuS+o3YuNeD3nwo6NvMG0wHQYDVR0OBBYEFKzJvDfhBvg8s21E\nVlcx+FpjXFh2MB8GA1UdIwQYMBaAFKzJvDfhBvg8s21EVlcx+FpjXFh2MA8GA1Ud\nEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49\nBAMCA0gAMEUCIQD+pGNIioRbiAeudNVnmt/U6F9wR2s27Z2Ud5bP4gfbagIgRfzJ\nTFZD6BtwV1L4XEcVryym1TVbPQW7wAZu8wkrdlc=\n-----END CERTIFICATE-----'
@@ -122,6 +122,30 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert search('u"/custom" && !b"keyword"')==1
         assert search('fixture')==1
         assert search('no-such-word-xyz')==0
+        # 请求头原文与正文边界：multipart 正文内含 \r\n\r\n，且管线化跟随一个请求；
+        # 两条流量的原文头必须各自正确，不得串头。
+        up=urllib.parse.urlsplit(custom_cred['http'])
+        auth_b64=base64.b64encode(f'{up.username}:{up.password}'.encode()).decode()
+        fx=server.server_port
+        mbody=(b'--X\r\nContent-Disposition: form-data; name="f"\r\n'
+               b'X-Payload-Header: sentinel\r\n\r\nVALUE-SENTINEL\r\n--X--\r\n')
+        mreq=(f'POST http://127.0.0.1:{fx}/upload HTTP/1.1\r\nHost: 127.0.0.1:{fx}\r\n'
+              f'Proxy-Authorization: Basic {auth_b64}\r\nContent-Length: {len(mbody)}\r\n\r\n').encode()+mbody
+        mreq+=(f'GET http://127.0.0.1:{fx}/after-multipart HTTP/1.1\r\nHost: 127.0.0.1:{fx}\r\n'
+               f'Proxy-Authorization: Basic {auth_b64}\r\nConnection: close\r\n\r\n').encode()
+        ms=socket.create_connection(('127.0.0.1',up.port),timeout=5)
+        ms.sendall(mreq)
+        while ms.recv(65536): pass
+        ms.close()
+        time.sleep(.4)
+        mflows=api(f'/projects/{custom["id"]}/flows')
+        pdet=api(f'/projects/{custom["id"]}/flows/'+next(f for f in mflows if f['url'].endswith('/upload'))['id'])
+        assert pdet['request'].startswith(f'POST http://127.0.0.1:{fx}/upload HTTP/1.1'), pdet['request'][:120]
+        phead=pdet['request'].split('\n\n')[0]
+        assert 'X-Payload-Header: sentinel' not in phead, 'multipart 正文伪头部混入了请求头原文'
+        assert 'X-Payload-Header: sentinel' in pdet['request'], 'multipart 正文未如实保留'
+        gdet=api(f'/projects/{custom["id"]}/flows/'+next(f for f in mflows if f['url'].endswith('/after-multipart'))['id'])
+        assert gdet['request'].startswith(f'GET http://127.0.0.1:{fx}/after-multipart HTTP/1.1'), gdet['request'][:120]
         # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
         assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
         try:
@@ -210,13 +234,51 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         # 单端口：SOCKS5 与 HTTP 共用同一端口（首字节嗅探分流）。
         assert curl(cred['socks'])==b'titangate-fixture-response'
         tls.shutdown()
+        # 旧库升级：v0.1 schema（缺 mitm/bind_addr/state/wrapped，无迁移表）接管后应自动补列并完全可用
+        if not os.environ.get('TITANGATE_TEST_DATABASE'):
+            legacy_dir=tempfile.mkdtemp(prefix='titangate-legacy-')
+            os.makedirs(f'{legacy_dir}/db'); os.makedirs(f'{legacy_dir}/keys')
+            pathlib.Path(f'{legacy_dir}/keys/master.key').write_bytes(os.urandom(32))
+            con=sqlite3.connect(f'{legacy_dir}/db/titangate.sqlite')
+            con.executescript(
+                'CREATE TABLE users(username TEXT PRIMARY KEY,password TEXT NOT NULL);'
+                'CREATE TABLE sessions(token TEXT PRIMARY KEY,username TEXT NOT NULL,expires INTEGER NOT NULL);'
+                'CREATE TABLE projects(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port INTEGER UNIQUE NOT NULL,socks_port INTEGER UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired INTEGER NOT NULL DEFAULT 0);'
+                'CREATE TABLE flows(id TEXT PRIMARY KEY,project TEXT NOT NULL,created_at INTEGER NOT NULL,method TEXT NOT NULL,url TEXT NOT NULL,status INTEGER NOT NULL,duration_ms INTEGER NOT NULL,error TEXT NOT NULL,truncated INTEGER NOT NULL);'
+                "INSERT INTO projects VALUES('legacy-1','admin','旧版项目','',18370,19370,'legacy_user','legacy-cipher',0);"
+                "INSERT INTO flows VALUES('legacy-flow-1','legacy-1',0,'GET','http://legacy.example/payload',200,5,'',0);")
+            con.commit(); con.close()
+            legacy=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21487','--data-dir',legacy_dir],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            try:
+                for _ in range(100):
+                    try:
+                        urllib.request.urlopen('http://127.0.0.1:21487/health',timeout=1); break
+                    except Exception: time.sleep(.1)
+                lcookies=http.cookiejar.CookieJar(); lclient=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(lcookies))
+                def lapi(path,data=None,method=None):
+                    req=urllib.request.Request('http://127.0.0.1:21487/api'+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'},method=method)
+                    return json.load(lclient.open(req,timeout=10))
+                ladmin=dict(line.split(': ',1) for line in (pathlib.Path(legacy_dir)/'bootstrap/admin.txt').read_text().splitlines())
+                lapi('/login',ladmin)
+                assert any(p['id']=='legacy-1' for p in lapi('/projects')), '旧库项目列表不可读（基线列未补齐）'
+                lh=lapi('/projects/legacy-1/history?limit=10')
+                assert lh['total']==1 and lh['items'][0]['url']=='http://legacy.example/payload' and lh['items'][0]['state']=='completed', lh
+                lnew=lapi('/projects',{'name':'legacy-new','port':18371})
+                lapi(f'/projects/{lnew["id"]}/start',{})
+                lcred=lapi(f'/projects/{lnew["id"]}/credentials',{})
+                assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',lcred['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
+                lnf=lapi(f'/projects/{lnew["id"]}/flows')
+                assert len(lnf)==1, lnf
+            finally:
+                legacy.terminate(); legacy.wait(timeout=10)
+                shutil.rmtree(legacy_dir, ignore_errors=True)
         req=urllib.request.Request('http://127.0.0.1:21488/api/projects',data=b'{}',headers={'Content-Type':'application/json','Origin':'http://evil.invalid'})
         try:client.open(req);raise AssertionError('foreign origin accepted')
         except urllib.error.HTTPError as e:assert e.code==403
         api('/logout',{})
         try:api('/projects');raise AssertionError('logout failed')
         except urllib.error.HTTPError as e:assert e.code==401
-        print('PASS: embedded UI, login, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, page title, multi-dim search (u/t/h/b/m/s + && || !), HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, CSRF and logout')
+        print('PASS: embedded UI, login, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, multipart/pipelined head fidelity, page title, multi-dim search (u/t/h/b/m/s + && || !), HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, legacy v0.1 DB upgrade, CSRF and logout')
     finally:
         if proc:proc.terminate();proc.wait(timeout=10)
         server.shutdown()

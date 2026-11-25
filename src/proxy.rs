@@ -113,13 +113,14 @@ fn clip(s: &str, n: usize) -> String {
 }
 fn decode_entities(s: &str) -> String {
     [
-        ("&amp;", "&"),
         ("&lt;", "<"),
         ("&gt;", ">"),
         ("&quot;", "\""),
         ("&#39;", "'"),
         ("&apos;", "'"),
         ("&nbsp;", " "),
+        // &amp; 放最后：先解其他实体再解 &amp;，保证 &amp;lt; 单次解码为 &lt; 而非 <。
+        ("&amp;", "&"),
     ]
     .iter()
     .fold(s.to_string(), |acc, (a, b)| acc.replace(a, b))
@@ -186,14 +187,7 @@ async fn proxy_http(State(p): State<Proxy>, req: axum::extract::Request) -> Resp
     let method = req.method().to_string();
     let target = req.uri().to_string();
     let record_id = uuid::Uuid::new_v4().to_string();
-    // 请求头原文：连接层捕获的原始字节（保持大小写），缺失时退回解析后的规范化拼接。
-    let head_text = match rawhead::take(&p.heads) {
-        Some(raw) => render_head(&raw),
-        None => format!(
-            "{method} {target} HTTP/1.1\n{}",
-            safe_headers(req.headers())
-        ),
-    };
+    let head_text = head_text(&p, &method, &target, req.headers());
     save_record(
         &p,
         &record_id,
@@ -213,6 +207,14 @@ async fn proxy_http(State(p): State<Proxy>, req: axum::extract::Request) -> Resp
         return connect(p, req, record_id, target, began).await;
     }
     forward_http(p, req, record_id, target, began, head_text).await
+}
+// 展示用请求头原文：优先连接层捕获的原始字节（保持大小写），
+// 校验请求行匹配当前请求防止错配；缺失时退回解析后的规范化拼接。
+fn head_text(p: &Proxy, method: &str, raw_target: &str, headers: &HeaderMap) -> String {
+    match rawhead::take_for(&p.heads, method, raw_target) {
+        Some(raw) => render_head(&raw),
+        None => format!("{method} {raw_target} HTTP/1.1\n{}", safe_headers(headers)),
+    }
 }
 // 展示用请求头原文：剔除代理认证头，统一换行（lines() 兼容 \r\n）。
 fn render_head(raw: &str) -> String {
@@ -448,10 +450,10 @@ async fn mitm_http(State(p): State<Proxy>, req: axum::extract::Request) -> Respo
         .to_string();
     let uri = req.uri().to_string();
     let target = if uri.starts_with("http://") || uri.starts_with("https://") {
-        uri
+        uri.clone()
     } else {
         let path = if uri.starts_with('/') {
-            uri
+            uri.clone()
         } else {
             format!("/{uri}")
         };
@@ -463,14 +465,8 @@ async fn mitm_http(State(p): State<Proxy>, req: axum::extract::Request) -> Respo
     let began = Instant::now();
     let method = req.method().to_string();
     let record_id = uuid::Uuid::new_v4().to_string();
-    // 内层请求同样取解密流上的请求头原文。
-    let head_text = match rawhead::take(&p.heads) {
-        Some(raw) => render_head(&raw),
-        None => format!(
-            "{method} {target} HTTP/1.1\n{}",
-            safe_headers(req.headers())
-        ),
-    };
+    // 内层请求在解密流上捕获原文（origin-form 目标与原始字节一致）。
+    let head_text = head_text(&p, &method, &uri, req.headers());
     save_record(
         &p,
         &record_id,

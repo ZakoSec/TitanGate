@@ -76,6 +76,29 @@ pub(super) enum Db {
     Pg(PgPool),
 }
 
+// 两后端统一的查询构造：|q, pool| 内书写后端无关的执行体，消除四份复制。
+macro_rules! per_backend {
+    ($db:expr, $sql:expr, $args:expr, |$q:ident, $pool:ident| $body:expr) => {
+        match $db {
+            Db::Sqlite($pool) => {
+                let mut $q = sqlx::query::<Sqlite>($sql);
+                for a in $args {
+                    $q = a.bind_sqlite($q);
+                }
+                $body
+            }
+            Db::Pg($pool) => {
+                let full = Self::pg_sql($sql);
+                let mut $q = sqlx::query::<Postgres>(&full);
+                for a in $args {
+                    $q = a.bind_pg($q);
+                }
+                $body
+            }
+        }
+    };
+}
+
 impl Db {
     // 约定：SQL 字面量中不出现 '?'，问号均为占位符（全代码库受此约束）。
     fn pg_sql(sql: &str) -> String {
@@ -93,104 +116,39 @@ impl Db {
         out
     }
     pub(super) async fn execute(&self, sql: &str, args: &[Val]) -> Result<()> {
-        match self {
-            Db::Sqlite(p) => {
-                let mut q = sqlx::query::<Sqlite>(sql);
-                for a in args {
-                    q = a.bind_sqlite(q);
-                }
-                q.execute(p).await?;
-            }
-            Db::Pg(p) => {
-                let full = Self::pg_sql(sql);
-                let mut q = sqlx::query::<Postgres>(&full);
-                for a in args {
-                    q = a.bind_pg(q);
-                }
-                q.execute(p).await?;
-            }
-        }
-        Ok(())
+        per_backend!(self, sql, args, |q, pool| {
+            q.execute(pool).await?;
+            Ok(())
+        })
     }
     pub(super) async fn fetch_one<T>(&self, sql: &str, args: &[Val]) -> Result<T>
     where
         T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,
     {
-        Ok(match self {
-            Db::Sqlite(p) => {
-                let mut q = sqlx::query::<Sqlite>(sql);
-                for a in args {
-                    q = a.bind_sqlite(q);
-                }
-                T::from_row(&q.fetch_one(p).await?)?
-            }
-            Db::Pg(p) => {
-                let full = Self::pg_sql(sql);
-                let mut q = sqlx::query::<Postgres>(&full);
-                for a in args {
-                    q = a.bind_pg(q);
-                }
-                T::from_row(&q.fetch_one(p).await?)?
-            }
-        })
+        per_backend!(self, sql, args, |q, pool| Ok(T::from_row(
+            &q.fetch_one(pool).await?
+        )?))
     }
     pub(super) async fn fetch_optional<T>(&self, sql: &str, args: &[Val]) -> Result<Option<T>>
     where
         T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,
     {
-        Ok(match self {
-            Db::Sqlite(p) => {
-                let mut q = sqlx::query::<Sqlite>(sql);
-                for a in args {
-                    q = a.bind_sqlite(q);
-                }
-                match q.fetch_optional(p).await? {
-                    Some(r) => Some(T::from_row(&r)?),
-                    None => None,
-                }
-            }
-            Db::Pg(p) => {
-                let full = Self::pg_sql(sql);
-                let mut q = sqlx::query::<Postgres>(&full);
-                for a in args {
-                    q = a.bind_pg(q);
-                }
-                match q.fetch_optional(p).await? {
-                    Some(r) => Some(T::from_row(&r)?),
-                    None => None,
-                }
-            }
-        })
+        per_backend!(self, sql, args, |q, pool| Ok(q
+            .fetch_optional(pool)
+            .await?
+            .map(|r| T::from_row(&r))
+            .transpose()?))
     }
     pub(super) async fn fetch_all<T>(&self, sql: &str, args: &[Val]) -> Result<Vec<T>>
     where
         T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,
     {
-        Ok(match self {
-            Db::Sqlite(p) => {
-                let mut q = sqlx::query::<Sqlite>(sql);
-                for a in args {
-                    q = a.bind_sqlite(q);
-                }
-                q.fetch_all(p)
-                    .await?
-                    .iter()
-                    .map(T::from_row)
-                    .collect::<sqlx::Result<Vec<_>>>()?
-            }
-            Db::Pg(p) => {
-                let full = Self::pg_sql(sql);
-                let mut q = sqlx::query::<Postgres>(&full);
-                for a in args {
-                    q = a.bind_pg(q);
-                }
-                q.fetch_all(p)
-                    .await?
-                    .iter()
-                    .map(T::from_row)
-                    .collect::<sqlx::Result<Vec<_>>>()?
-            }
-        })
+        per_backend!(self, sql, args, |q, pool| Ok(q
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .map(T::from_row)
+            .collect::<sqlx::Result<Vec<_>>>()?))
     }
 }
 
@@ -320,12 +278,96 @@ const PG_BASELINE: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS flows_project_cursor ON flows(project,created_at DESC,seq DESC)",
 ];
 /// 版本 2：标题列与多维检索 blob（请求/响应头、请求/响应正文的小写前缀）。
-const V2: &[&str] = &[
-    "ALTER TABLE flows ADD COLUMN title TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE flows ADD COLUMN search_head TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE flows ADD COLUMN search_body TEXT NOT NULL DEFAULT ''",
+/// 列新增走 add_column（存在即跳过）：迁移中断后可安全重跑，不会因重复列卡死启动。
+const V2_COLUMNS: &[(&str, &str, &str, &str)] = &[
+    (
+        "flows",
+        "title",
+        "title TEXT NOT NULL DEFAULT ''",
+        "title TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "flows",
+        "search_head",
+        "search_head TEXT NOT NULL DEFAULT ''",
+        "search_head TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "flows",
+        "search_body",
+        "search_body TEXT NOT NULL DEFAULT ''",
+        "search_body TEXT NOT NULL DEFAULT ''",
+    ),
 ];
-const MIGRATIONS: &[(i64, &[&str], &[&str])] = &[(1, SQLITE_BASELINE, PG_BASELINE), (2, V2, V2)];
+/// 迁移步骤：(版本, SQLite 语句, PG 语句, 幂等加列)。
+const MIGRATIONS: &[(i64, &[&str], &[&str], &[(&str, &str, &str, &str)])] = &[
+    (1, SQLITE_BASELINE, PG_BASELINE, &[]),
+    (2, &[], &[], V2_COLUMNS),
+];
+
+/// v0.1 时代靠启动时 PRAGMA 补列的基线列：(表, 列, SQLite 定义, PG 定义)。
+/// 旧库接管时逐列补齐，任何中间版本的旧库都能收敛到基线。
+const LEGACY_REPAIR: &[(&str, &str, &str, &str)] = &[
+    (
+        "projects",
+        "mitm",
+        "mitm INTEGER NOT NULL DEFAULT 1",
+        "mitm BIGINT NOT NULL DEFAULT 1",
+    ),
+    ("projects", "bind_addr", "bind_addr TEXT", "bind_addr TEXT"),
+    (
+        "flows",
+        "state",
+        "state TEXT NOT NULL DEFAULT 'completed'",
+        "state TEXT NOT NULL DEFAULT 'completed'",
+    ),
+    (
+        "flows",
+        "wrapped",
+        "wrapped INTEGER NOT NULL DEFAULT 0",
+        "wrapped BIGINT NOT NULL DEFAULT 0",
+    ),
+];
+
+// 幂等加列：存在即跳过。表名/列名均为编译期常量，无注入面。
+async fn add_column(
+    db: &Db,
+    backend: Backend,
+    table: &str,
+    column: &str,
+    sqlite_def: &str,
+    pg_def: &str,
+) -> Result<()> {
+    let exists = match backend {
+        Backend::Sqlite => {
+            // pragma_table_info 表值函数：只取列名，避免 PRAGMA 首列 cid 的整型解码。
+            let rows: Vec<(String,)> = db
+                .fetch_all(&format!("SELECT name FROM pragma_table_info('{table}')"), &[])
+                .await?;
+            rows.iter().any(|r| r.0.eq_ignore_ascii_case(column))
+        }
+        Backend::Postgres => {
+            let row: Option<(String,)> = db
+                .fetch_optional(
+                    &format!(
+                        "SELECT column_name FROM information_schema.columns WHERE table_name='{table}' AND column_name='{column}'"
+                    ),
+                    &[],
+                )
+                .await?;
+            row.is_some()
+        }
+    };
+    if !exists {
+        let def = match backend {
+            Backend::Sqlite => sqlite_def,
+            Backend::Postgres => pg_def,
+        };
+        db.execute(&format!("ALTER TABLE {table} ADD COLUMN {def}"), &[])
+            .await?;
+    }
+    Ok(())
+}
 
 pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
     db.execute(
@@ -333,8 +375,9 @@ pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
         &[],
     )
     .await?;
-    // 旧版 SQLite 库无迁移表：检测到既有业务表且无迁移记录时补记基线版本，
-    // 避免把已建库误判为全新库；全新库从版本 1 起正常执行。
+    // 旧版 SQLite 库无迁移表：检测到既有业务表且无迁移记录时，先补齐基线缺列
+    // （v0.1 靠启动时 PRAGMA 补列，不同时期旧库缺列各异）再补记基线版本；
+    // 全新库从版本 1 起正常执行。
     if backend == Backend::Sqlite {
         let has_tables: Option<(i64,)> = db
             .fetch_optional(
@@ -346,6 +389,9 @@ pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
             .fetch_one("SELECT COUNT(*) FROM schema_migrations", &[])
             .await?;
         if has_tables.is_some() && applied.0 == 0 {
+            for &(table, column, sqlite_def, pg_def) in LEGACY_REPAIR {
+                add_column(db, backend, table, column, sqlite_def, pg_def).await?;
+            }
             db.execute(
                 "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?)",
                 &[Val::i(now())],
@@ -357,7 +403,7 @@ pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
         .fetch_all("SELECT version FROM schema_migrations", &[])
         .await?;
     let done: std::collections::HashSet<i64> = done.into_iter().map(|r| r.0).collect();
-    for &(version, sqlite_script, pg_script) in MIGRATIONS {
+    for &(version, sqlite_script, pg_script, columns) in MIGRATIONS {
         if done.contains(&version) {
             continue;
         }
@@ -367,11 +413,22 @@ pub(super) async fn migrate(db: &Db, backend: Backend) -> Result<()> {
         } {
             db.execute(stmt, &[]).await?;
         }
-        db.execute(
-            "INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)",
-            &[Val::i(version), Val::i(now())],
-        )
-        .await?;
+        for &(table, column, sqlite_def, pg_def) in columns {
+            add_column(db, backend, table, column, sqlite_def, pg_def).await?;
+        }
+        // 版本记录写入允许唯一冲突：迁移体已幂等，另一个实例并发完成同一版本时跳过。
+        if let Err(e) = db
+            .execute(
+                "INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)",
+                &[Val::i(version), Val::i(now())],
+            )
+            .await
+        {
+            let msg = e.to_string().to_lowercase();
+            if !(msg.contains("unique") || msg.contains("duplicate")) {
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
