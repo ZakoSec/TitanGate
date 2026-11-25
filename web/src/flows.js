@@ -28,7 +28,7 @@ export const FlowView = {
     </div>
     <div class="toolbar">
       <div class="tb-left">
-        <div class="search"><span class="s-ico">⌕</span><input v-model="q" placeholder="搜索 URL / 错误信息，回车立即应用" @keyup.enter="apply"></div>
+        <div class="search"><span class="s-ico">⌕</span><input v-model="q" placeholder='多维搜索：u"…" t"标题" h"头" b"正文" m"方法" s"状态"，支持 && || !，回车应用' @keyup.enter="apply"></div>
         <select v-model="fMethod" @change="apply">
           <option value="">全部方法</option>
           <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option>
@@ -68,21 +68,22 @@ export const FlowView = {
       <div class="tbl-wrap">
         <table class="tbl">
           <thead><tr>
-            <th class="c-time">时间</th><th class="c-meth">方法</th><th>URL</th>
+            <th class="c-time">时间</th><th class="c-meth">方法</th><th>URL</th><th class="c-title">标题</th>
             <th class="c-st">状态</th><th class="c-dur">耗时</th><th class="c-state">情况</th><th class="c-act"></th>
           </tr></thead>
           <tbody>
-            <tr v-if="!items.length && !loading"><td colspan="7"><div class="tbl-empty">
+            <tr v-if="!items.length && !loading"><td colspan="8"><div class="tbl-empty">
               <div class="te-glyph">◌</div>
               <p v-if="hasFilter">没有匹配筛选条件的流量</p>
               <p v-else>暂无流量记录</p>
               <p class="dim">启动代理并在测试工具中配置代理地址后，请求会实时出现在这里</p>
             </div></td></tr>
-            <tr v-if="loading && !items.length"><td colspan="7" class="dim tbl-loading">加载中…</td></tr>
+            <tr v-if="loading && !items.length"><td colspan="8" class="dim tbl-loading">加载中…</td></tr>
             <tr v-for="f in items" :key="f.id" :class="{on: detail && detail.id === f.id, failed: f.error}" @click="show(f)">
               <td class="c-time mono" :title="fmtDate(f.created_at)">{{fmtTime(f.created_at)}}</td>
               <td class="c-meth"><span class="mtag" :class="mcls(f.method)">{{f.method}}</span></td>
               <td class="c-url mono" :title="f.url"><span class="u-host">{{hostOf(f.url)}}</span><span class="u-path">{{pathOf(f.url)}}</span></td>
+              <td class="c-title" :title="f.title || ''">{{f.title}}</td>
               <td class="c-st"><span class="mono bold" :class="scls(f.status)">{{f.status || '—'}}</span></td>
               <td class="c-dur mono" :class="{slow: f.duration_ms > 3000}">{{f.duration_ms}} ms</td>
               <td class="c-state"><span class="sdot" :class="'sd-' + f.state"></span>{{STATE_TXT[f.state] || f.state}}</td>

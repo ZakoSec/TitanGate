@@ -229,7 +229,7 @@ titangate-data/
 ├── captures/
 ├── keys/master.key
 ├── certificates/
-└── bootstrap/
+└── .env                      # 管理员账密与数据库选择（0600）
 ```
 
 首次启动自动建目录、迁移选定数据库、生成机密和一次性管理员凭据。通过受控本机 CLI 读取初始凭据，首次登录要求修改；日志仅提示读取方式。重复启动保留原有账号、密钥和 CA。
