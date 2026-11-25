@@ -56,5 +56,83 @@ pub(crate) fn set(data_dir: &Path, key: &str, value: &str) -> Result<(), std::io
         out.push_str(&line);
         out.push('\n');
     }
-    std::fs::write(&path, out)
+    // .env 含管理员密码与数据库凭据：始终以 0600 写入。
+    write_private(&path, out.as_bytes())
+}
+fn write_private(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 已存在的文件 mode 不受 OpenOptions 影响，显式收紧。
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// 旧版本把初始管理员凭据写在 bootstrap/admin.txt。启动时迁移到 .env 并移除旧文件，
+/// 避免升级后用户找不到密码；.env 已有密码时仅清理旧文件。
+pub(crate) fn migrate_legacy(dir: &Path) {
+    let legacy = dir.join("bootstrap/admin.txt");
+    if !legacy.exists() {
+        return;
+    }
+    if load(dir).contains_key("ADMIN_PASSWORD") {
+        let _ = std::fs::remove_file(&legacy);
+        let _ = std::fs::remove_dir(dir.join("bootstrap"));
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&legacy) else {
+        return;
+    };
+    let mut user = None;
+    let mut pass = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("username: ") {
+            user = Some(v.trim().to_string());
+        }
+        if let Some(v) = line.strip_prefix("password: ") {
+            pass = Some(v.trim().to_string());
+        }
+    }
+    if let (Some(user), Some(pass)) = (user, pass) {
+        if set(dir, "ADMIN_USERNAME", &user).is_ok() && set(dir, "ADMIN_PASSWORD", &pass).is_ok() {
+            let _ = std::fs::remove_file(&legacy);
+            let _ = std::fs::remove_dir(dir.join("bootstrap"));
+            println!("已将初始管理员凭据从 bootstrap/admin.txt 迁移到 .env");
+        }
+    }
+}
+
+/// 收紧既有 .env 权限为 0600（文件不存在则忽略）。
+pub(crate) fn secure(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir.join(".env"), std::fs::Permissions::from_mode(0o600));
+    }
+}
+/// 确保 .env 中存在管理员凭据；缺失时生成并持久化。
+/// 返回 (用户名, 密码, 是否本次生成)。
+pub(crate) fn ensure_admin(dir: &Path) -> Result<(String, String, bool), std::io::Error> {
+    let env = load(dir);
+    let username = env
+        .get("ADMIN_USERNAME")
+        .cloned()
+        .unwrap_or_else(|| "admin".into());
+    if let Some(password) = env.get("ADMIN_PASSWORD") {
+        return Ok((username, password.clone(), false));
+    }
+    let password = crate::secret();
+    set(dir, "ADMIN_USERNAME", &username)?;
+    set(dir, "ADMIN_PASSWORD", &password)?;
+    Ok((username, password, true))
 }

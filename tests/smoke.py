@@ -4,6 +4,15 @@ import base64, http.cookiejar, http.server, json, os, pathlib, shutil, socket, s
 # 自签测试证书（含 127.0.0.1 SAN，有效期至 2046），仅用于本地 HTTPS 夹具，验证 MITM 链路。
 CERT = '-----BEGIN CERTIFICATE-----\nMIIBmTCCAT+gAwIBAgIULN+3WaZurgb2vHxvdV/sYSXEq34wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEyNDE2MzYxM1oXDTQ2MTExOTE2\nMzYxM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEFNSoHzOn21QVzn76V09vyCpiHlASV9ytYr0RpONuvRbTFJsO/ZoZ0B8o\nnPrdHdiaJ5e6vJFuS+o3YuNeD3nwo6NvMG0wHQYDVR0OBBYEFKzJvDfhBvg8s21E\nVlcx+FpjXFh2MB8GA1UdIwQYMBaAFKzJvDfhBvg8s21EVlcx+FpjXFh2MA8GA1Ud\nEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49\nBAMCA0gAMEUCIQD+pGNIioRbiAeudNVnmt/U6F9wR2s27Z2Ud5bP4gfbagIgRfzJ\nTFZD6BtwV1L4XEcVryym1TVbPQW7wAZu8wkrdlc=\n-----END CERTIFICATE-----'
 KEY = '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZtYdaW55Wgdzcp9L\n9xBu2Qfjro/+ajbdViy4Rf5w6TWhRANCAAQU1KgfM6fbVBXOfvpXT2/IKmIeUBJX\n3K1ivRGk4269FtMUmw79mhnQHyic+t0d2Jonl7q8kW5L6jdi414PefCj\n-----END PRIVATE KEY-----'
+def read_env(path):
+    """读取 .env 的 KEY=VALUE（忽略注释与空行）。"""
+    out = {}
+    for line in pathlib.Path(path).read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith('#') and '=' in line:
+            k, v = line.split('=', 1)
+            out[k.strip()] = v.strip()
+    return out
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BINARY = ROOT / 'target/release/titangate'
 def ws_collect(port, cookie, pid, trigger, match, timeout=6):
@@ -76,12 +85,15 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         req=urllib.request.Request('http://127.0.0.1:21488/api'+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'},method=method)
         return json.load(client.open(req,timeout=10))
     try:
-        # .env：默认管理员密码优先于随机生成
-        (pathlib.Path(directory)/'.env').write_text('ADMIN_PASSWORD=env-smoke-pass-9\n')
+        # .env：管理员账密唯一来源（不再生成 bootstrap/admin.txt）
+        (pathlib.Path(directory)/'.env').write_text('ADMIN_USERNAME=admin\nADMIN_PASSWORD=env-smoke-pass-9\n')
         launch()
         html=urllib.request.urlopen('http://127.0.0.1:21488/').read(); assert b'assets/' in html
-        admin=dict(line.split(': ',1) for line in (pathlib.Path(directory)/'bootstrap/admin.txt').read_text().splitlines())
-        assert admin['password']=='env-smoke-pass-9', admin  # .env 指定的默认密码生效
+        env_creds=read_env(pathlib.Path(directory)/'.env')
+        admin={'username':env_creds['ADMIN_USERNAME'],'password':env_creds['ADMIN_PASSWORD']}
+        assert not (pathlib.Path(directory)/'bootstrap/admin.txt').exists(), '不应再生成 bootstrap/admin.txt'
+        assert admin['password']=='env-smoke-pass-9', admin  # .env 指定的密码生效
+        assert oct((pathlib.Path(directory)/'.env').stat().st_mode & 0o777)=='0o600', '.env 应 0600' 
         api('/login',admin)
         project=api('/projects',{'name':'Smoke project','description':'local fixture','port':18350})
         pid=project['id']
@@ -266,7 +278,9 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             assert not port_open(project['http_port']), '切换后代理监听应已停止'
             assert api('/projects')==[], 'JWT 会话应跨库保持并看到空项目列表'  # 会话不落库，切换后保持登录
             env_text=(pathlib.Path(directory)/'.env').read_text()
-            assert f'DATABASE_URL={alt}' in env_text, env_text  # 选择写入 .env
+            # 持久化为相对数据目录的路径（不依赖当前工作目录）
+            tgt=read_env(pathlib.Path(directory)/'.env').get('DATABASE_URL','')
+            assert tgt and (pathlib.Path(directory)/tgt).resolve()==pathlib.Path(alt).resolve(), env_text
             api('/projects',{'name':'alt-only','port':18441})
             # 切回默认库：项目与期望运行状态恢复，alt 库项目不在此库（会话全程未重建）
             sw2=api('/system/database',{'kind':'sqlite','path':''})
@@ -284,12 +298,14 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                 if port_open(project['http_port']): break
                 time.sleep(.1)
             assert port_open(project['http_port']), '切回后期望运行的项目应自动恢复监听'
-            assert f'DATABASE_URL={alt}' not in (pathlib.Path(directory)/'.env').read_text()
+            assert read_env(pathlib.Path(directory)/'.env').get('DATABASE_URL','')=='', '切回默认库后应清空 DATABASE_URL'
         # 旧库升级：v0.1 schema（缺 mitm/bind_addr/state/wrapped，无迁移表）接管后应自动补列并完全可用
         if not os.environ.get('TITANGATE_TEST_DATABASE'):
             legacy_dir=tempfile.mkdtemp(prefix='titangate-legacy-')
-            os.makedirs(f'{legacy_dir}/db'); os.makedirs(f'{legacy_dir}/keys')
+            os.makedirs(f'{legacy_dir}/db'); os.makedirs(f'{legacy_dir}/keys'); os.makedirs(f'{legacy_dir}/bootstrap')
             pathlib.Path(f'{legacy_dir}/keys/master.key').write_bytes(os.urandom(32))
+            pathlib.Path(f'{legacy_dir}/bootstrap/admin.txt').write_text('username: admin\npassword: legacy-admin-pass\n')
+            pathlib.Path(f'{legacy_dir}/bootstrap/admin.txt').chmod(0o600)
             con=sqlite3.connect(f'{legacy_dir}/db/titangate.sqlite')
             con.executescript(
                 'CREATE TABLE users(username TEXT PRIMARY KEY,password TEXT NOT NULL);'
@@ -309,7 +325,10 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                 def lapi(path,data=None,method=None):
                     req=urllib.request.Request('http://127.0.0.1:21487/api'+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'},method=method)
                     return json.load(lclient.open(req,timeout=10))
-                ladmin=dict(line.split(': ',1) for line in (pathlib.Path(legacy_dir)/'bootstrap/admin.txt').read_text().splitlines())
+                lenv=read_env(pathlib.Path(legacy_dir)/'.env')
+                assert lenv.get('ADMIN_PASSWORD')=='legacy-admin-pass', lenv  # 旧凭据已迁入 .env
+                assert not (pathlib.Path(legacy_dir)/'bootstrap/admin.txt').exists(), '迁移后应移除旧文件'
+                ladmin={'username':lenv['ADMIN_USERNAME'],'password':lenv['ADMIN_PASSWORD']}
                 lapi('/login',ladmin)
                 assert any(p['id']=='legacy-1' for p in lapi('/projects')), '旧库项目列表不可读（基线列未补齐）'
                 lh=lapi('/projects/legacy-1/history?limit=10')
@@ -323,6 +342,28 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             finally:
                 legacy.terminate(); legacy.wait(timeout=10)
                 shutil.rmtree(legacy_dir, ignore_errors=True)
+            # --reset-admin：.env 密码与库内哈希不一致时重建管理员
+            reset_dir=tempfile.mkdtemp(prefix='titangate-reset-')
+            try:
+                first=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21486','--data-dir',reset_dir],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                for _ in range(100):
+                    try: urllib.request.urlopen('http://127.0.0.1:21486/health',timeout=1); break
+                    except Exception: time.sleep(.1)
+                first.terminate(); first.wait(timeout=10)
+                envf=pathlib.Path(reset_dir)/'.env'
+                rcreds=read_env(envf)
+                envf.write_text(f"ADMIN_USERNAME=admin\nADMIN_PASSWORD=reset-pass-42\n")
+                second=subprocess.Popen([str(BINARY),'--listen','127.0.0.1:21486','--data-dir',reset_dir,'--reset-admin'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                try:
+                    for _ in range(100):
+                        try: urllib.request.urlopen('http://127.0.0.1:21486/health',timeout=1); break
+                        except Exception: time.sleep(.1)
+                    rr=urllib.request.Request('http://127.0.0.1:21486/api/login',data=json.dumps({'username':'admin','password':'reset-pass-42'}).encode(),headers={'Content-Type':'application/json'})
+                    assert json.load(urllib.request.urlopen(rr,timeout=5))['username']=='admin', 'reset-admin 后应可用 .env 密码登录'
+                finally:
+                    second.terminate(); second.wait(timeout=10)
+            finally:
+                shutil.rmtree(reset_dir, ignore_errors=True)
         req=urllib.request.Request('http://127.0.0.1:21488/api/projects',data=b'{}',headers={'Content-Type':'application/json','Origin':'http://evil.invalid'})
         try:client.open(req);raise AssertionError('foreign origin accepted')
         except urllib.error.HTTPError as e:assert e.code==403

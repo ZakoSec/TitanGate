@@ -17,10 +17,12 @@ cargo build --release --locked
 
 最终用户只需对应系统架构的 `titangate` 可执行文件，无需 Node.js、Rust、Docker 或独立 SQLite 服务。当前构建工作在 macOS 上验证，其他系统发行验证列入后续任务。发布构建会将 `web/dist` 编译进二进制；修改前端后需重新构建二进制。
 
-首次启动生成 `titangate-data/bootstrap/admin.txt`，从该文件读取管理员账号密码。文件在 Unix 上权限为 0600。密码不会输出到普通日志，请保护整个数据目录。
+管理员账号密码只保存在数据目录的 `.env`（Unix 权限 0600）：首次启动若未配置则随机生成并写入，之后按 `.env` 生效。忘记密码或升级后凭据不一致时，可用 `--reset-admin` 按 `.env` 重置。密码不会输出到普通日志，请保护整个数据目录。
 
 ```sh
 ./target/release/titangate --data-dir ./my-data --listen 127.0.0.1:1488
+# 忘记管理员密码：按 .env 中的 ADMIN_USERNAME / ADMIN_PASSWORD 重置
+./target/release/titangate --reset-admin
 ```
 
 代理默认监听 `0.0.0.0`（可经 `--proxy-bind` 调整全局默认），每个项目还可在新建/编辑时单独指定监听地址（留空跟随全局）。代理端口均有账号密码认证，但对外暴露时请确认网络可达范围，并仅通过可信网络或安全隧道使用。`--listen` 单独控制管理后台（仍默认 127.0.0.1），`--public-host` 只决定复制地址。
@@ -44,11 +46,11 @@ cargo build --release --locked
 ```sh
 # titangate-data/.env
 ADMIN_USERNAME=admin          # 默认管理员用户名（首次引导与切换空库时生效）
-ADMIN_PASSWORD=your-password  # 缺省随机生成并写入 bootstrap/admin.txt
+ADMIN_PASSWORD=your-password  # 缺省随机生成并写回 .env
 DATABASE_URL=                 # 空=数据目录默认 SQLite；SQLite 路径；postgres://…
 ```
 
-`.env` 仅在对应项未由启动参数指定时生效；已初始化的数据库不受 `ADMIN_*` 影响。
+`.env` 仅在对应项未由启动参数指定时生效；已初始化数据库中的管理员密码以库内哈希为准，可用 `--reset-admin` 用 `.env` 凭据重置。旧版本写在 `bootstrap/admin.txt` 的凭据会在启动时自动迁入 `.env` 并删除旧文件。
 
 ### 管理后台在线切换数据库
 

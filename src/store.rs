@@ -255,6 +255,55 @@ pub(crate) fn normalize_path(p: &std::path::Path) -> std::path::PathBuf {
     }
     out
 }
+// 转为绝对路径（data_dir 可能是相对路径，比较前必须统一基准）。
+fn absolute(p: &std::path::Path) -> std::path::PathBuf {
+    if p.is_absolute() {
+        normalize_path(p)
+    } else {
+        normalize_path(&std::env::current_dir().unwrap_or_default().join(p))
+    }
+}
+/// 解析 SQLite 路径并做穿越校验：结果必须位于数据目录内，返回绝对路径。
+pub(crate) fn resolve_sqlite_path(
+    input: &str,
+    data_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let raw = std::path::Path::new(input);
+    let resolved = if raw.is_absolute() {
+        normalize_path(raw)
+    } else {
+        absolute(&data_dir.join(raw))
+    };
+    let root = absolute(data_dir);
+    anyhow::ensure!(
+        resolved.starts_with(&root),
+        "SQLite 路径必须在数据目录内，拒绝越界路径: {input}"
+    );
+    anyhow::ensure!(!resolved.is_dir(), "SQLite 路径不能是目录: {input}");
+    Ok(resolved)
+}
+/// 规范化数据库选择用于持久化：默认库为空串；数据目录内的 SQLite 存为相对数据目录的路径
+/// （避免 .env 依赖当前工作目录）；PG 连接串原样保留。
+pub(crate) fn canonical_target(raw: &str, data_dir: &std::path::Path) -> String {
+    let target = raw.trim();
+    if target.is_empty()
+        || target.starts_with("postgres://")
+        || target.starts_with("postgresql://")
+        || target.starts_with("sqlite:")
+    {
+        return target.to_string();
+    }
+    let root = absolute(data_dir);
+    match resolve_sqlite_path(target, data_dir) {
+        Ok(resolved) if resolved == root.join("db/titangate.sqlite") => String::new(),
+        Ok(resolved) => match resolved.strip_prefix(&root) {
+            Ok(rel) => rel.to_string_lossy().into_owned(),
+            Err(_) => target.to_string(),
+        },
+        // 越界：原样返回，交由 connect 拒绝并报错。
+        Err(_) => target.to_string(),
+    }
+}
 
 pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Result<(Db, Backend)> {
     let target = database.trim();
@@ -271,29 +320,13 @@ pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Resul
     let options = if target.starts_with("sqlite:") {
         SqliteConnectOptions::from_str(target).context("SQLite 连接串无效")?
     } else {
+        // 路径穿越防护：解析后的绝对路径必须位于数据目录内。
+        // 管理后台可在线切换数据库（并写入 .env 持久化），
+        // 不能因此获得数据目录之外的任意文件写入能力。
         let path = if target.is_empty() {
             data_dir.join("db/titangate.sqlite")
         } else {
-            // 路径穿越防护：解析后的绝对路径必须位于数据目录内。
-            // 管理后台可在线切换数据库（并写入 .env 持久化），
-            // 不能因此获得数据目录之外的任意文件写入能力。
-            let resolved = std::path::Path::new(target);
-            let absolute = if resolved.is_absolute() {
-                resolved.to_path_buf()
-            } else {
-                data_dir.join(resolved)
-            };
-            let normalized = normalize_path(&absolute);
-            let root = normalize_path(data_dir);
-            anyhow::ensure!(
-                normalized.starts_with(&root),
-                "SQLite 路径必须在数据目录内，拒绝越界路径: {target}"
-            );
-            if !absolute.exists() && absolute.extension().is_none() {
-                // 带分隔符的相对写法（如 db/x.sqlite）落到目录上时建目录
-                anyhow::bail!("SQLite 路径不能是目录");
-            }
-            normalized
+            resolve_sqlite_path(target, data_dir)?
         };
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

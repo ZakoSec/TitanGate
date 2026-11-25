@@ -35,20 +35,11 @@ pub(super) async fn switch_database(
         "sqlite" => {
             let raw = input.path.trim();
             if !raw.is_empty() {
-                // 提前拦截越界路径（connect 内部还有同样校验，此处给出更明确的位置提示）
-                let resolved = if std::path::Path::new(raw).is_absolute() {
-                    std::path::PathBuf::from(raw)
-                } else {
-                    a.dir.join(raw)
-                };
-                if !store::normalize_path(&resolved).starts_with(&store::normalize_path(&a.dir)) {
-                    return Err(ApiError(
-                        StatusCode::BAD_REQUEST,
-                        "SQLite 路径必须在数据目录内，不允许 ../ 或绝对路径越界".into(),
-                    ));
-                }
+                // 越界路径在此给出明确错误；通过后规范化为相对数据目录的路径持久化。
+                store::resolve_sqlite_path(raw, &a.dir)
+                    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
             }
-            raw.to_string()
+            store::canonical_target(raw, &a.dir)
         }
 
         _ => {
@@ -100,15 +91,10 @@ pub(super) async fn switch_database(
     let mut bootstrap_kind = "none";
     let count: (i64,) = new_db.fetch_one("SELECT COUNT(*) FROM users", &[]).await?;
     if count.0 == 0 {
-        let env = envfile::load(&a.dir);
-        let username = env.get("ADMIN_USERNAME").cloned().unwrap_or("admin".into());
-        let from_env = env.get("ADMIN_PASSWORD");
-        let password = from_env.cloned().unwrap_or_else(secret);
-        bootstrap_kind = if from_env.is_none() {
-            "generated"
-        } else {
-            "env"
-        };
+        // 凭据只存 .env：已配置则沿用；缺失则生成并写回（同时回显给用户）。
+        let (username, password, generated) =
+            envfile::ensure_admin(&a.dir).map_err(|e| anyhow::anyhow!("写入 .env 失败: {e}"))?;
+        bootstrap_kind = if generated { "generated" } else { "env" };
         let hash = Argon2::default()
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
@@ -119,11 +105,7 @@ pub(super) async fn switch_database(
                 &[Val::s(&username), Val::s(hash)],
             )
             .await?;
-        private_replace(
-            &a.dir.join("bootstrap/admin.txt"),
-            format!("username: {username}\npassword: {password}\n").as_bytes(),
-        )?;
-        if from_env.is_none() {
+        if generated {
             boot = Some((username, password));
         }
     }

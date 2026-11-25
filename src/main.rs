@@ -7,7 +7,7 @@ pub(crate) use state::*;
 mod proxy;
 mod rawhead;
 mod store;
-use argon2::{password_hash::SaltString, Argon2, PasswordHasher};
+use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use clap::Parser;
 use proxy::start_proxy;
 use rust_embed::RustEmbed;
@@ -26,6 +26,9 @@ struct Args {
     public_host: String,
     #[arg(long, default_value = "0.0.0.0")]
     proxy_bind: String,
+    /// 用 .env 中的管理员凭据重置登录密码（忘记密码或升级后凭据不一致时使用）。
+    #[arg(long)]
+    reset_admin: bool,
 }
 #[derive(RustEmbed)]
 #[folder = "web/dist/"]
@@ -35,17 +38,61 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     // 依赖树可能同时启用 ring 与 aws-lc-rs feature，显式选定进程级 TLS provider。
     let _ = rustls::crypto::ring::default_provider().install_default();
-    for d in ["captures", "keys", "bootstrap"] {
+    for d in ["captures", "keys"] {
         std::fs::create_dir_all(args.data_dir.join(d))?;
     }
-    // .env（数据目录内）：默认管理员账号与数据库选择。
+    // .env（数据目录内）：默认管理员账号与数据库选择；启动即收紧权限。
+    envfile::migrate_legacy(&args.data_dir);
     let env = envfile::load(&args.data_dir);
+    envfile::secure(&args.data_dir);
     let locked = !args.database.trim().is_empty();
-    let selection = if locked {
+    // 规范化选择：数据目录内路径存为相对数据目录的形式，避免 .env 依赖当前工作目录。
+    let raw_selection = if locked {
         args.database.trim().to_string()
     } else {
         env.get("DATABASE_URL").cloned().unwrap_or_default()
     };
+    let mut selection = store::canonical_target(&raw_selection, &args.data_dir);
+    if !locked {
+        // .env 属于配置文件：SQLite 路径失效（如数据目录被复制/搬迁后越界）时告警并回退默认库，
+        // 避免整个实例无法启动；CLI --database 是显式选择，越界仍硬失败。
+        let is_sqlite_path = !selection.is_empty()
+            && !selection.starts_with("postgres://")
+            && !selection.starts_with("postgresql://")
+            && !selection.starts_with("sqlite:");
+        if is_sqlite_path && store::resolve_sqlite_path(&selection, &args.data_dir).is_err() {
+            // 先按文件名在数据目录 db/ 内找同名库（数据目录被复制/搬迁的典型场景），
+            // 找不到才回退默认库。
+            let remapped = std::path::Path::new(&selection)
+                .file_name()
+                .map(|name| args.data_dir.join("db").join(name))
+                .filter(|candidate| candidate.is_file());
+            match remapped {
+                Some(_) => {
+                    let name = std::path::Path::new(&selection)
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    eprintln!(
+                        "警告：.env 的 DATABASE_URL 越界（{selection}），已改指向数据目录内同名库 db/{name}"
+                    );
+                    selection = format!("db/{name}");
+                }
+                None => {
+                    eprintln!(
+                        "警告：.env 的 DATABASE_URL 不可用（{selection}），已回退到数据目录默认 SQLite"
+                    );
+                    selection = String::new();
+                }
+            }
+        }
+        if selection != raw_selection {
+            if let Err(e) = envfile::set(&args.data_dir, "DATABASE_URL", &selection) {
+                eprintln!("规范化 .env DATABASE_URL 失败: {e}");
+            }
+        }
+    }
     let (db, backend) = store::connect(&selection, &args.data_dir).await?;
     store::migrate(&db, backend).await?;
     // 主密钥保护加密的项目凭据：库里已有加密数据而密钥缺失时拒绝启动。
@@ -71,27 +118,52 @@ async fn main() -> Result<()> {
     )
     .await?;
     let count: (i64,) = db.fetch_one("SELECT COUNT(*) FROM users", &[]).await?;
-    if count.0 == 0 {
-        // 首次引导：管理员账号优先取 .env（ADMIN_USERNAME/ADMIN_PASSWORD），缺省随机。
-        let username = env.get("ADMIN_USERNAME").cloned().unwrap_or("admin".into());
-        let password = env.get("ADMIN_PASSWORD").cloned().unwrap_or_else(secret);
+    if count.0 == 0 || args.reset_admin {
+        // 首次引导（或 --reset-admin 重置）：管理员账号密码取 .env
+        //（ADMIN_USERNAME / ADMIN_PASSWORD），缺省随机生成并写回 .env——凭据只存 .env 一处。
+        let (username, password, generated) = envfile::ensure_admin(&args.data_dir)?;
         let hash = Argon2::default()
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
             .to_string();
         db.execute(
-            "INSERT INTO users VALUES(?,?)",
+            "INSERT INTO users VALUES(?,?) ON CONFLICT(username) DO UPDATE SET password=excluded.password",
             &[Val::s(&username), Val::s(hash)],
         )
         .await?;
-        private_write(
-            &args.data_dir.join("bootstrap/admin.txt"),
-            format!("username: {username}\npassword: {password}\n").as_bytes(),
-        )?;
-        println!(
-            "初始管理员凭据：{}",
-            args.data_dir.join("bootstrap/admin.txt").display()
-        );
+        if args.reset_admin {
+            println!(
+                "已重置管理员密码：{username}（凭据见 {}）",
+                args.data_dir.join(".env").display()
+            );
+        } else if generated {
+            println!(
+                "初始管理员凭据已生成：{}（username: {username}）",
+                args.data_dir.join(".env").display()
+            );
+        } else {
+            println!(
+                "已按 .env 配置创建管理员：{username}（{}）",
+                args.data_dir.join(".env").display()
+            );
+        }
+    } else {
+        // 一致性校验：.env 中的密码必须能验证当前管理员哈希，否则提示恢复方式。
+        let env_now = envfile::load(&args.data_dir);
+        let row: Option<(String, String)> = db
+            .fetch_optional("SELECT username,password FROM users", &[])
+            .await?;
+        if let (Some((username, hash)), Some(pw)) = (row, env_now.get("ADMIN_PASSWORD").cloned()) {
+            let ok = PasswordHash::new(&hash)
+                .map(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
+                .unwrap_or(false);
+            if !ok {
+                eprintln!(
+                    "警告：.env 的 ADMIN_PASSWORD 与数据库管理员 {username} 不一致，\
+                     登录将失败。可执行 `--reset-admin` 用 .env 凭据重置。"
+                );
+            }
+        }
     }
     let root_ca = mitm::load_or_create(&args.data_dir)?;
     let app = Arc::new(App {

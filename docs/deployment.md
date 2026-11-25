@@ -10,7 +10,7 @@ SQLite 采用原生单文件部署。Docker 用于 PostgreSQL 等服务组件，
 ./titangate
 ```
 
-访问 `http://127.0.0.1:1488`。首次启动从 `./titangate-data/bootstrap/admin.txt` 读取随机管理员凭据，普通日志不打印密码。
+访问 `http://127.0.0.1:1488`。管理员凭据保存在 `./titangate-data/.env`（`ADMIN_USERNAME` / `ADMIN_PASSWORD`，权限 0600）；首次启动未配置时随机生成并写入，普通日志不打印密码。忘记密码可用 `--reset-admin` 重置。
 
 | 参数 | 默认值与作用 |
 | --- | --- |
@@ -29,7 +29,7 @@ titangate-data/
 ├── db/titangate.sqlite
 ├── captures/
 ├── keys/master.key
-└── bootstrap/admin.txt
+└── .env                      # 管理员账密与数据库选择（0600）
 ```
 
 保持数据目录不变即可恢复项目、代理密码和历史记录。已有数据库但主密钥缺失时拒绝启动，必须恢复原密钥。改变工作目录时建议明确传入绝对路径的 `--data-dir`，避免意外初始化新实例。

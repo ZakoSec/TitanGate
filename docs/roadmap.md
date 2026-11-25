@@ -26,7 +26,7 @@
 
 ### P0 B 账号与代理项目
 
-- [x] 管理员凭据：默认账号密码取数据目录 .env（ADMIN_USERNAME / ADMIN_PASSWORD），缺省随机生成并写入 bootstrap/admin.txt；存储切换到空库时自动重建并刷新该文件。
+- [x] 管理员凭据：默认账号密码取数据目录 .env（ADMIN_USERNAME / ADMIN_PASSWORD），缺省随机生成并写入 .env；存储切换到空库时沿用/补齐 .env 凭据；`--reset-admin` 可按 .env 重置密码；旧版 bootstrap/admin.txt 启动时自动迁入 .env 并删除。
 - [x] 实现登录、退出、会话失效、写操作 CSRF 防护和项目归属校验（用户管理与多人协作暂缓，需要时另行立项）。
 - [x] 创建、编辑、列出和删除项目，项目归属用户；删除确认包含历史清理，删除中保留可查询状态直至清理完成。
 - [x] 分配并持久保存 HTTP 与 SOCKS5 端口；默认 20 组，分配耗尽或冲突时提示原因。

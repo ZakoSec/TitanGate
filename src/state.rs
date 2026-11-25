@@ -187,16 +187,3 @@ pub(crate) fn private_write(path: &std::path::Path, data: &[u8]) -> Result<()> {
     o.open(path)?.write_all(data)?;
     Ok(())
 }
-// 覆盖式写入（0600）：存储切换后重建管理员时刷新 bootstrap/admin.txt。
-pub(crate) fn private_replace(path: &std::path::Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o.open(path)?.write_all(data)?;
-    Ok(())
-}
