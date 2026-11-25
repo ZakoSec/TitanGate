@@ -105,6 +105,12 @@ option { background: var(--panel2); color: var(--txt); }
 /* ---------- 提示 ---------- */
 .alert { border-radius: 6px; padding: 8px 12px; font-size: 12px; margin: 12px 0 0; display: flex; align-items: center; gap: 8px; }
 .alert.err { background: rgba(240, 100, 106, .1); border: 1px solid rgba(240, 100, 106, .3); color: var(--red2); }
+.alert.warn { background: rgba(232, 162, 60, .09); border: 1px solid rgba(232, 162, 60, .35); color: var(--orange); line-height: 1.7; }
+/* 存储切换弹窗 */
+.db-cur { display: flex; align-items: center; gap: 10px; padding: 4px 0 2px; font-size: 12.5px; }
+.db-cur span { color: var(--mut); }
+.db-cur code { flex: 1; min-width: 0; color: var(--acc2); background: #141519; border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-cur input[type="radio"] { margin-right: 6px; accent-color: var(--acc); }
 .alert-x { margin-left: auto; cursor: pointer; background: none; border: none; color: inherit; font-size: 12px; padding: 0 4px; }
 .toast {
   position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 300;

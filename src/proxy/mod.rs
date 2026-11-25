@@ -25,7 +25,9 @@ pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
         return Ok(());
     }
     let r: ProjectRow =
-        a.db.fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(id)])
+        a.db.read()
+            .await
+            .fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(id)])
             .await?;
     // 项目级监听地址优先（bind_addr），留空跟随全局 --proxy-bind。
     let bind = r
@@ -44,7 +46,9 @@ pub(super) async fn start_proxy(a: Shared, id: &str) -> Result<()> {
         mitm: r.mitm != 0,
         heads: rawhead::new_queue(),
     };
-    a.db.execute("UPDATE projects SET desired=1 WHERE id=?", &[Val::s(id)])
+    a.db.read()
+        .await
+        .execute("UPDATE projects SET desired=1 WHERE id=?", &[Val::s(id)])
         .await?;
     let p1 = p.clone();
     let t1 = tokio::spawn(async move {

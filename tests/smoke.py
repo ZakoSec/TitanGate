@@ -76,9 +76,12 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         req=urllib.request.Request('http://127.0.0.1:21488/api'+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'},method=method)
         return json.load(client.open(req,timeout=10))
     try:
+        # .env：默认管理员密码优先于随机生成
+        (pathlib.Path(directory)/'.env').write_text('ADMIN_PASSWORD=env-smoke-pass-9\n')
         launch()
         html=urllib.request.urlopen('http://127.0.0.1:21488/').read(); assert b'assets/' in html
         admin=dict(line.split(': ',1) for line in (pathlib.Path(directory)/'bootstrap/admin.txt').read_text().splitlines())
+        assert admin['password']=='env-smoke-pass-9', admin  # .env 指定的默认密码生效
         api('/login',admin)
         project=api('/projects',{'name':'Smoke project','description':'local fixture','port':18350})
         pid=project['id']
@@ -234,6 +237,40 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         # 单端口：SOCKS5 与 HTTP 共用同一端口（首字节嗅探分流）。
         assert curl(cred['socks'])==b'titangate-fixture-response'
         tls.shutdown()
+        # 存储切换：停止代理 → 新 SQLite 文件（空库重建管理员）→ 旧会话失效 → 切回并恢复
+        if not os.environ.get('TITANGATE_TEST_DATABASE'):
+            def port_open(p):
+                s=socket.socket(); s.settimeout(.5)
+                try: s.connect(('127.0.0.1',p)); return True
+                except OSError: return False
+                finally: s.close()
+            assert port_open(project['http_port']), '前置：项目代理应在监听'
+            alt=str(pathlib.Path(directory)/'alt.sqlite')
+            sw=api('/system/database',{'kind':'sqlite','path':alt})
+            assert sw['database']=='sqlite' and sw['relogin'] and sw['bootstrapped'] and sw['admin_password'], sw
+            assert sw['admin_password']=='env-smoke-pass-9', sw  # 空库重建沿用 .env 默认账密
+            for _ in range(30):
+                if not port_open(project['http_port']): break
+                time.sleep(.1)
+            assert not port_open(project['http_port']), '切换后代理监听应已停止'
+            try: api('/projects'); raise AssertionError('切换后旧会话仍有效')
+            except urllib.error.HTTPError as e: assert e.code==401
+            env_text=(pathlib.Path(directory)/'.env').read_text()
+            assert f'DATABASE_URL={alt}' in env_text, env_text  # 选择写入 .env
+            api('/login',admin)  # 用重建的管理员（.env 账密）登录空库
+            assert api('/projects')==[]
+            api('/projects',{'name':'alt-only','port':18441})
+            # 切回默认库：项目与期望运行状态恢复，alt 库项目不在此库
+            sw2=api('/system/database',{'kind':'sqlite','path':''})
+            assert not sw2['bootstrapped'], sw2
+            api('/login',admin)
+            plist=api('/projects')
+            assert any(p['id']==pid for p in plist) and not any(p['name']=='alt-only' for p in plist), plist
+            for _ in range(30):
+                if port_open(project['http_port']): break
+                time.sleep(.1)
+            assert port_open(project['http_port']), '切回后期望运行的项目应自动恢复监听'
+            assert f'DATABASE_URL={alt}' not in (pathlib.Path(directory)/'.env').read_text()
         # 旧库升级：v0.1 schema（缺 mitm/bind_addr/state/wrapped，无迁移表）接管后应自动补列并完全可用
         if not os.environ.get('TITANGATE_TEST_DATABASE'):
             legacy_dir=tempfile.mkdtemp(prefix='titangate-legacy-')
@@ -278,7 +315,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api('/logout',{})
         try:api('/projects');raise AssertionError('logout failed')
         except urllib.error.HTTPError as e:assert e.code==401
-        print('PASS: embedded UI, login, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, multipart/pipelined head fidelity, page title, multi-dim search (u/t/h/b/m/s + && || !), HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, legacy v0.1 DB upgrade, CSRF and logout')
+        print('PASS: embedded UI, login, .env bootstrap, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, multipart/pipelined head fidelity, page title, multi-dim search (u/t/h/b/m/s + && || !), HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, online DB switch (stop proxies + bootstrap + restore), legacy v0.1 DB upgrade, CSRF and logout')
     finally:
         if proc:proc.terminate();proc.wait(timeout=10)
         server.shutdown()

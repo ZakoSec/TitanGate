@@ -1,4 +1,5 @@
 mod api;
+mod envfile;
 mod history;
 mod mitm;
 mod state;
@@ -16,7 +17,8 @@ struct Args {
     listen: String,
     #[arg(long, default_value = "titangate-data")]
     data_dir: PathBuf,
-    /// 数据库：postgres://… 或 SQLite 文件路径；缺省使用数据目录内 SQLite。
+    /// 数据库：postgres://… 或 SQLite 文件路径。
+    /// 优先级：本参数 > 数据目录 .env 的 DATABASE_URL > 数据目录默认 SQLite。
     /// 连接失败时直接报错退出，不自动切换数据库。
     #[arg(long, default_value = "")]
     database: String,
@@ -36,7 +38,15 @@ async fn main() -> Result<()> {
     for d in ["captures", "keys", "bootstrap"] {
         std::fs::create_dir_all(args.data_dir.join(d))?;
     }
-    let (db, backend) = store::connect(&args.database, &args.data_dir).await?;
+    // .env（数据目录内）：默认管理员账号与数据库选择。
+    let env = envfile::load(&args.data_dir);
+    let locked = !args.database.trim().is_empty();
+    let selection = if locked {
+        args.database.trim().to_string()
+    } else {
+        env.get("DATABASE_URL").cloned().unwrap_or_default()
+    };
+    let (db, backend) = store::connect(&selection, &args.data_dir).await?;
     store::migrate(&db, backend).await?;
     // 主密钥保护加密的项目凭据：库里已有加密数据而密钥缺失时拒绝启动。
     let kp = args.data_dir.join("keys/master.key");
@@ -62,16 +72,21 @@ async fn main() -> Result<()> {
     .await?;
     let count: (i64,) = db.fetch_one("SELECT COUNT(*) FROM users", &[]).await?;
     if count.0 == 0 {
-        let password = secret();
+        // 首次引导：管理员账号优先取 .env（ADMIN_USERNAME/ADMIN_PASSWORD），缺省随机。
+        let username = env.get("ADMIN_USERNAME").cloned().unwrap_or("admin".into());
+        let password = env.get("ADMIN_PASSWORD").cloned().unwrap_or_else(secret);
         let hash = Argon2::default()
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
             .to_string();
-        db.execute("INSERT INTO users VALUES('admin',?)", &[Val::s(hash)])
-            .await?;
+        db.execute(
+            "INSERT INTO users VALUES(?,?)",
+            &[Val::s(&username), Val::s(hash)],
+        )
+        .await?;
         private_write(
             &args.data_dir.join("bootstrap/admin.txt"),
-            format!("username: admin\npassword: {password}\n").as_bytes(),
+            format!("username: {username}\npassword: {password}\n").as_bytes(),
         )?;
         println!(
             "初始管理员凭据：{}",
@@ -80,8 +95,9 @@ async fn main() -> Result<()> {
     }
     let root_ca = mitm::load_or_create(&args.data_dir)?;
     let app = Arc::new(App {
-        db,
-        backend,
+        db: RwLock::new(db),
+        db_target: std::sync::Mutex::new(selection),
+        database_locked: locked,
         dir: args.data_dir,
         key,
         host: args.public_host,
@@ -101,6 +117,8 @@ async fn main() -> Result<()> {
     });
     for (id,) in app
         .db
+        .read()
+        .await
         .fetch_all::<(String,)>("SELECT id FROM projects WHERE desired=1", &[])
         .await?
     {

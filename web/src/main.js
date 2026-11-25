@@ -136,6 +136,50 @@ createApp({
       catch (e) { ca.value.open = false; notify(e.message, 'err'); }
       finally { ca.value.busy = false; }
     }
+    // —— 存储切换 —— //
+    const dbModal = ref({open: false, busy: false, info: null, result: null});
+    const dbForm = ref({kind: 'sqlite', path: '', url: ''});
+    async function openDb() {
+      dbModal.value.open = true;
+      dbModal.value.result = null;
+      dbForm.value = {kind: 'sqlite', path: '', url: ''};
+      dbModal.value.busy = true;
+      try {
+        const r = await fetch('/health');
+        dbModal.value.info = await r.json();
+      } catch (e) { dbModal.value.open = false; notify('无法读取当前数据库状态', 'err'); }
+      finally { dbModal.value.busy = false; }
+    }
+    async function submitDbSwitch() {
+      const m = dbModal.value;
+      const body = {
+        kind: dbForm.value.kind,
+        ...(dbForm.value.kind === 'postgres'
+          ? {url: dbForm.value.url.trim()}
+          : {path: dbForm.value.path.trim()}),
+      };
+      if (body.kind === 'postgres' && !body.url) {
+        notify('请填写 PostgreSQL 连接串', 'err');
+        return;
+      }
+      m.busy = true;
+      try {
+        m.result = await api('/system/database', {method: 'POST', body: JSON.stringify(body)});
+        notify(m.result.locked
+          ? '已切换（启动参数指定了数据库，重启后将恢复；请重新登录）'
+          : '已切换数据库，请重新登录');
+      } catch (e) { notify(e.message, 'err'); }
+      finally { m.busy = false; }
+    }
+    async function afterDbSwitch() {
+      try { await api('/logout', {method: 'POST'}); } catch { /* 会话已随切换失效 */ }
+      location.reload();
+    }
+    function copyDbCreds() {
+      const r = dbModal.value.result;
+      copyText('username: ' + r.admin_username + '\npassword: ' + r.admin_password,
+        () => notify('新库管理员凭据已复制'), () => notify('浏览器不允许自动复制', 'err'));
+    }
     function downloadCa() {
       const blob = new Blob([ca.value.data.pem], {type: 'application/x-pem-certificate'});
       const a = document.createElement('a');
@@ -158,6 +202,7 @@ createApp({
         projModal.value.open = false;
         del.value.open = false;
         ca.value.open = false;
+        if (!dbModal.value.result) dbModal.value.open = false;
       }
     }
     onMounted(() => {
@@ -169,9 +214,10 @@ createApp({
     });
     return {
       user, projects, selected, toast, login, loginBusy, loginErr,
-      projModal, form, formErr, del, sideMini, toggling, ca,
+      projModal, form, formErr, del, sideMini, toggling, ca, dbModal, dbForm,
       notify, signin, openCreate, startEdit, submitProject, askDelete, confirmDelete, toggleSide,
-      toggleRun, setMitm, openCa, downloadCa, copyFp, logout, open: p => (selected.value = p),
+      toggleRun, setMitm, openCa, downloadCa, copyFp, openDb, submitDbSwitch, afterDbSwitch, copyDbCreds,
+      logout, open: p => (selected.value = p),
     };
   },
   template: `
@@ -203,7 +249,7 @@ createApp({
         <button class="btn sm ghost side-toggle" @click="toggleSide" :title="sideMini ? '展开项目栏' : '收起项目栏'">{{sideMini ? '»' : '«'}}</button>
         <span class="logo">◈</span><b>TitanGate</b><span class="tagline">渗透测试流量代理网关</span>
       </div>
-      <div class="tb-user"><button class="btn ghost" @click="openCa">🛡 CA 证书</button><span class="uchip">◍ {{user.username}}</span><button class="btn ghost" @click="logout">退出</button></div>
+      <div class="tb-user"><button class="btn ghost" @click="openDb">🗄 存储</button><button class="btn ghost" @click="openCa">🛡 CA 证书</button><span class="uchip">◍ {{user.username}}</span><button class="btn ghost" @click="logout">退出</button></div>
     </header>
     <div class="shell">
       <aside class="side" :class="{mini: sideMini}">
@@ -299,6 +345,56 @@ createApp({
         <div class="m-foot">
           <button class="btn ghost" @click="ca.open = false">关闭</button>
           <button v-if="ca.data" class="btn acc" @click="downloadCa">下载 titangate-ca.pem</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="dbModal.open" class="mask" @click.self="!dbModal.result && (dbModal.open = false)">
+      <div class="modal slim">
+        <div class="m-head"><b>🗄 存储切换</b><button v-if="!dbModal.result" class="btn sm ghost" @click="dbModal.open = false">✕</button></div>
+        <div class="m-body">
+          <template v-if="!dbModal.result">
+            <div class="db-cur">
+              <span>当前数据库</span>
+              <b>{{dbModal.info ? (dbModal.info.database === 'postgres' ? 'PostgreSQL' : 'SQLite') : '…'}}</b>
+              <code class="mono">{{dbModal.info ? dbModal.info.target : ''}}</code>
+            </div>
+            <div class="form-sec">
+              <div class="fs-title">切换目标<span>SQLite 可新建或指向既有文件</span></div>
+              <label class="lab"><input type="radio" value="sqlite" v-model="dbForm.kind"> SQLite 单文件</label>
+              <template v-if="dbForm.kind === 'sqlite'">
+                <input class="inp mono" v-model="dbForm.path" placeholder="文件路径，留空使用数据目录默认库">
+                <p class="fs-hint">填写新路径即新建数据库；填写既有路径即切换回历史库（凭据与流量随之恢复）。</p>
+              </template>
+              <label class="lab"><input type="radio" value="postgres" v-model="dbForm.kind"> PostgreSQL</label>
+              <template v-if="dbForm.kind === 'postgres'">
+                <input class="inp mono" v-model="dbForm.url" placeholder="postgres://user:pass@host:5432/titangate">
+                <p class="fs-hint">连接信息同时写入数据目录 .env 的 DATABASE_URL（启动参数 --database 优先于 .env）。</p>
+              </template>
+            </div>
+            <div class="alert warn">⚠ 切换将停止全部代理监听并中断所有活动连接；期望运行的项目会在切换完成后自动恢复。切换后当前登录立即失效，需重新登录。</div>
+            <div v-if="dbModal.info && dbModal.info.locked" class="alert warn">⚠ 启动参数 --database 指定了数据库：切换仅本次运行有效，重启后恢复为启动参数指定的库。</div>
+          </template>
+          <template v-else>
+            <p style="margin: 4px 0 10px">已切换至 <b>{{dbModal.result.database === 'postgres' ? 'PostgreSQL' : 'SQLite'}}</b>：<code class="mono">{{dbModal.result.target}}</code></p>
+            <template v-if="dbModal.result.bootstrapped">
+              <p class="dim">目标库为空库，已自动创建管理员（凭据已写入 bootstrap/admin.txt）：</p>
+              <div class="cred-row"><span class="cred-k">用户名</span><code>{{dbModal.result.admin_username}}</code></div>
+              <div class="cred-row"><span class="cred-k">密码</span><code>{{dbModal.result.admin_password}}</code></div>
+              <p class="dim">请立即复制保存，稍后使用它重新登录。</p>
+            </template>
+            <p v-else class="dim">请使用该数据库原有的账号重新登录。</p>
+          </template>
+        </div>
+        <div class="m-foot">
+          <template v-if="!dbModal.result">
+            <button class="btn ghost" @click="dbModal.open = false">取消</button>
+            <button class="btn danger" :disabled="dbModal.busy" @click="submitDbSwitch">{{dbModal.busy ? '切换中…' : '停止代理并切换'}}</button>
+          </template>
+          <template v-else>
+            <button class="btn ghost" @click="copyDbCreds">复制凭据</button>
+            <button class="btn acc" @click="afterDbSwitch">重新登录</button>
+          </template>
         </div>
       </div>
     </div>

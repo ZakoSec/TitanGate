@@ -2,6 +2,7 @@
 pub(crate) mod auth;
 pub(crate) mod flows;
 pub(crate) mod projects;
+pub(crate) mod system;
 use crate::*;
 use axum::{
     http::StatusCode,
@@ -31,6 +32,7 @@ pub(crate) fn routes(app: Shared) -> Router {
         .route("/api/projects/{id}/flows", get(flows::flows))
         .route("/api/projects/{id}/history", get(history::history))
         .route("/api/ca", get(flows::ca))
+        .route("/api/system/database", post(system::switch_database))
         .route("/api/projects/{id}/ws", get(flows::ws_events))
         .route(
             "/api/projects/{id}/flows/{flow}/replay",

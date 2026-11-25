@@ -76,6 +76,23 @@ pub(super) enum Db {
     Pg(PgPool),
 }
 
+impl Db {
+    // 当前后端类型（运行时换库后随之变化）。
+    pub(super) fn backend(&self) -> Backend {
+        match self {
+            Db::Sqlite(_) => Backend::Sqlite,
+            Db::Pg(_) => Backend::Postgres,
+        }
+    }
+    // 切换数据库前优雅关闭旧连接池。
+    pub(super) async fn close(&self) {
+        match self {
+            Db::Sqlite(p) => p.close().await,
+            Db::Pg(p) => p.close().await,
+        }
+    }
+}
+
 // 两后端统一的查询构造：|q, pool| 内书写后端无关的执行体，消除四份复制。
 macro_rules! per_backend {
     ($db:expr, $sql:expr, $args:expr, |$q:ident, $pool:ident| $body:expr) => {

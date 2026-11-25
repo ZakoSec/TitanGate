@@ -25,13 +25,17 @@ pub(crate) use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Insta
 pub(crate) use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{Mutex, RwLock},
     task::JoinHandle,
 };
 
 pub(crate) struct App {
-    pub(crate) db: Db,
-    pub(crate) backend: Backend,
+    // 当前数据库连接池：运行时可在「存储切换」中被整体替换（先停全部代理再换）。
+    pub(crate) db: RwLock<Db>,
+    // 当前数据库选择原文：空串=数据目录默认 SQLite；路径=SQLite 文件；postgres://…=PG。
+    pub(crate) db_target: std::sync::Mutex<String>,
+    // 启动参数 --database 显式指定时为 true：切换仅本次运行有效，不写入 .env。
+    pub(crate) database_locked: bool,
     pub(crate) dir: PathBuf,
     pub(crate) key: [u8; 32],
     pub(crate) host: String,
@@ -42,6 +46,21 @@ pub(crate) struct App {
     pub(crate) admin_port: u16,
     // 流量事件广播：(项目 ID, 流量摘要 JSON)，WebSocket 订阅端按项目过滤后推送前端。
     pub(crate) hub: tokio::sync::broadcast::Sender<(String, Value)>,
+}
+// 展示用数据库地址：默认库展开为完整路径；PG 连接串中的密码打码。
+pub(crate) fn display_target(raw: &str, data_dir: &std::path::Path) -> String {
+    if raw.is_empty() {
+        return data_dir.join("db/titangate.sqlite").display().to_string();
+    }
+    if let Some(scheme_end) = raw.find("://") {
+        let rest = &raw[scheme_end + 3..];
+        if let Some(at) = rest.find('@') {
+            if let Some(colon) = rest[..at].find(':') {
+                return format!("{}***{}", &raw[..scheme_end + 3 + colon + 1], &rest[at..]);
+            }
+        }
+    }
+    raw.to_string()
 }
 pub(crate) type Shared = Arc<App>;
 pub(crate) type ApiResult = std::result::Result<Json<Value>, ApiError>;
@@ -103,22 +122,26 @@ pub(crate) async fn auth(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
         })
         .unwrap_or("");
     let row: Option<(String,)> =
-        a.db.fetch_optional(
-            "SELECT username FROM sessions WHERE token=? AND expires>?",
-            &[Val::s(token), Val::i(now())],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .fetch_optional(
+                "SELECT username FROM sessions WHERE token=? AND expires>?",
+                &[Val::s(token), Val::i(now())],
+            )
+            .await?;
     row.map(|r| r.0)
         .ok_or(ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()))
 }
 pub(crate) async fn owned(a: &App, h: &HeaderMap, id: &str) -> Result<(), ApiError> {
     let owner = auth(a, h).await?;
     let exists: Option<(String,)> =
-        a.db.fetch_optional(
-            "SELECT id FROM projects WHERE id=? AND owner=?",
-            &[Val::s(id), Val::s(owner)],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .fetch_optional(
+                "SELECT id FROM projects WHERE id=? AND owner=?",
+                &[Val::s(id), Val::s(owner)],
+            )
+            .await?;
     if exists.is_none() {
         return Err(ApiError(StatusCode::NOT_FOUND, "项目不存在".into()));
     }
@@ -128,6 +151,19 @@ pub(crate) fn private_write(path: &std::path::Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(data)?;
+    Ok(())
+}
+// 覆盖式写入（0600）：存储切换后重建管理员时刷新 bootstrap/admin.txt。
+pub(crate) fn private_replace(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

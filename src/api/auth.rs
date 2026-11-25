@@ -17,18 +17,27 @@ pub(super) struct Login {
     password: String,
 }
 pub(super) async fn health(State(a): State<Shared>) -> ApiResult {
-    Ok(Json(json!({"status":"ok","database":a.backend.name()})))
+    let backend = a.db.read().await.backend();
+    let raw = a.db_target.lock().unwrap().clone();
+    Ok(Json(json!({
+        "status":"ok",
+        "database":backend.name(),
+        "target":display_target(&raw, &a.dir),
+        "locked":a.database_locked,
+    })))
 }
 pub(super) async fn login(
     State(a): State<Shared>,
     Json(input): Json<Login>,
 ) -> Result<Response, ApiError> {
     let row: Option<(String,)> =
-        a.db.fetch_optional(
-            "SELECT password FROM users WHERE username=?",
-            &[Val::s(&input.username)],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .fetch_optional(
+                "SELECT password FROM users WHERE username=?",
+                &[Val::s(&input.username)],
+            )
+            .await?;
     let valid = row
         .and_then(|(hash,)| {
             PasswordHash::new(&hash).ok().map(|h| {
@@ -45,15 +54,17 @@ pub(super) async fn login(
         ));
     }
     let token = secret();
-    a.db.execute(
-        "INSERT INTO sessions VALUES(?,?,?)",
-        &[
-            Val::s(&token),
-            Val::s(&input.username),
-            Val::i(now() + 86400),
-        ],
-    )
-    .await?;
+    a.db.read()
+        .await
+        .execute(
+            "INSERT INTO sessions VALUES(?,?,?)",
+            &[
+                Val::s(&token),
+                Val::s(&input.username),
+                Val::i(now() + 86400),
+            ],
+        )
+        .await?;
     Ok((
         [(
             "set-cookie",
@@ -71,7 +82,9 @@ pub(super) async fn logout(State(a): State<Shared>, h: HeaderMap) -> Result<Resp
     if let Some(c) = h.get("cookie").and_then(|v| v.to_str().ok()) {
         for t in c.split(';') {
             if let Some(t) = t.trim().strip_prefix("tg_session=") {
-                a.db.execute("DELETE FROM sessions WHERE token=?", &[Val::s(t)])
+                a.db.read()
+                    .await
+                    .execute("DELETE FROM sessions WHERE token=?", &[Val::s(t)])
                     .await?;
             }
         }

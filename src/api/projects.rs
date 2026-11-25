@@ -12,15 +12,15 @@ use store::{ProjectRow, Val};
 
 pub(super) async fn projects(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
     let owner = auth(&a, &h).await?;
+    let seq = a.db.read().await.backend().seq_col();
     let rows: Vec<ProjectRow> =
-        a.db.fetch_all(
-            &format!(
-                "SELECT * FROM projects WHERE owner=? ORDER BY {} DESC",
-                a.backend.seq_col()
-            ),
-            &[Val::s(&owner)],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .fetch_all(
+                &format!("SELECT * FROM projects WHERE owner=? ORDER BY {seq} DESC"),
+                &[Val::s(&owner)],
+            )
+            .await?;
     let runs = a.runs.lock().await;
     Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.id,"name":r.name,"description":r.description,"http_port":r.http_port,"socks_port":r.socks_port,"username":r.username,"host":a.host,"running":runs.contains_key(&r.id),"mitm":r.mitm!=0,"bind":effective_bind(&a,&r.bind_addr)})).collect())))
 }
@@ -64,7 +64,9 @@ pub(super) async fn create(
     }
     let _guard = a.runs.lock().await;
     let used: Vec<(i64, i64)> =
-        a.db.fetch_all("SELECT http_port,socks_port FROM projects", &[])
+        a.db.read()
+            .await
+            .fetch_all("SELECT http_port,socks_port FROM projects", &[])
             .await?;
     // 端口：自定义优先校验（避开管理端口与已占用端口），否则从默认池自动分配。
     let port = match p.port {
@@ -145,7 +147,7 @@ pub(super) async fn create(
         }
         None => None,
     };
-    a.db.execute(
+    a.db.read().await.execute(
         "INSERT INTO projects(id,owner,name,description,http_port,socks_port,username,password,bind_addr) VALUES(?,?,?,?,?,?,?,?,?)",
         &[Val::s(&id), Val::s(owner), Val::s(&p.name), Val::s(&p.description), Val::i(port), Val::i(port), Val::s(&username), Val::s(password), Val::OptS(bind.clone())],
     ).await.map_err(|e| {
@@ -161,11 +163,13 @@ pub(super) async fn create(
 }
 pub(super) async fn used_username_exists(a: &App, username: &str) -> Result<bool, ApiError> {
     let row: Option<(String,)> =
-        a.db.fetch_optional(
-            "SELECT username FROM projects WHERE username=?",
-            &[Val::s(username)],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .fetch_optional(
+                "SELECT username FROM projects WHERE username=?",
+                &[Val::s(username)],
+            )
+            .await?;
     Ok(row.is_some())
 }
 pub(super) async fn credentials(
@@ -175,7 +179,9 @@ pub(super) async fn credentials(
 ) -> ApiResult {
     owned(&a, &h, &id).await?;
     let r: ProjectRow =
-        a.db.fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(&id)])
+        a.db.read()
+            .await
+            .fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(&id)])
             .await?;
     let user = r.username;
     let password = decrypt(&a, &r.password)?;
@@ -232,7 +238,9 @@ pub(super) async fn settings(
 ) -> ApiResult {
     owned(&a, &h, &id).await?;
     let row: ProjectRow =
-        a.db.fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(&id)])
+        a.db.read()
+            .await
+            .fetch_one("SELECT * FROM projects WHERE id=?", &[Val::s(&id)])
             .await?;
     let mut name: String = row.name;
     let mut description: String = row.description;
@@ -271,11 +279,13 @@ pub(super) async fn settings(
                 ));
             }
             let used: Vec<(i64, i64)> =
-                a.db.fetch_all(
-                    "SELECT http_port,socks_port FROM projects WHERE id<>?",
-                    &[Val::s(&id)],
-                )
-                .await?;
+                a.db.read()
+                    .await
+                    .fetch_all(
+                        "SELECT http_port,socks_port FROM projects WHERE id<>?",
+                        &[Val::s(&id)],
+                    )
+                    .await?;
             if used.iter().any(|r| r.0 == custom || r.1 == custom) {
                 return Err(ApiError(
                     StatusCode::CONFLICT,
@@ -295,11 +305,13 @@ pub(super) async fn settings(
                 ));
             }
             let taken: Option<(String,)> =
-                a.db.fetch_optional(
-                    "SELECT username FROM projects WHERE username=? AND id<>?",
-                    &[Val::s(u), Val::s(&id)],
-                )
-                .await?;
+                a.db.read()
+                    .await
+                    .fetch_optional(
+                        "SELECT username FROM projects WHERE username=? AND id<>?",
+                        &[Val::s(u), Val::s(&id)],
+                    )
+                    .await?;
             if taken.is_some() {
                 return Err(ApiError(StatusCode::CONFLICT, "该用户名已被占用".into()));
             }
@@ -346,16 +358,18 @@ pub(super) async fn settings(
             }
         }
     }
-    a.db.execute(
+    a.db.read().await.execute(
         "UPDATE projects SET name=?,description=?,http_port=?,socks_port=?,username=?,mitm=?,bind_addr=? WHERE id=?",
         &[Val::s(&name), Val::s(&description), Val::i(port), Val::i(port), Val::s(&username), Val::i(mitm as i64), Val::OptS(bind.clone()), Val::s(&id)],
     ).await?;
     if password_changed {
-        a.db.execute(
-            "UPDATE projects SET password=? WHERE id=?",
-            &[Val::s(password_cipher.unwrap()), Val::s(&id)],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .execute(
+                "UPDATE projects SET password=? WHERE id=?",
+                &[Val::s(password_cipher.unwrap()), Val::s(&id)],
+            )
+            .await?;
     }
     if running {
         start_proxy(a.clone(), &id)
@@ -383,14 +397,20 @@ pub(super) async fn delete_project(
         }
     }
     let ids: Vec<(String,)> =
-        a.db.fetch_all("SELECT id FROM flows WHERE project=?", &[Val::s(&id)])
+        a.db.read()
+            .await
+            .fetch_all("SELECT id FROM flows WHERE project=?", &[Val::s(&id)])
             .await?;
     for (fid,) in &ids {
         let _ = std::fs::remove_file(a.dir.join("captures").join(format!("{fid}.json")));
     }
-    a.db.execute("DELETE FROM flows WHERE project=?", &[Val::s(&id)])
+    a.db.read()
+        .await
+        .execute("DELETE FROM flows WHERE project=?", &[Val::s(&id)])
         .await?;
-    a.db.execute("DELETE FROM projects WHERE id=?", &[Val::s(&id)])
+    a.db.read()
+        .await
+        .execute("DELETE FROM projects WHERE id=?", &[Val::s(&id)])
         .await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -419,7 +439,9 @@ pub(super) async fn stop(
             let _ = task.await;
         }
     }
-    a.db.execute("UPDATE projects SET desired=0 WHERE id=?", &[Val::s(id)])
+    a.db.read()
+        .await
+        .execute("UPDATE projects SET desired=0 WHERE id=?", &[Val::s(id)])
         .await?;
     Ok(Json(json!({"ok":true})))
 }

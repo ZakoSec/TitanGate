@@ -68,6 +68,8 @@ pub(super) async fn flows(
     owned(&a, &h, &id).await?;
     let rows: Vec<FlowRow> = a
         .db
+        .read()
+        .await
         .fetch_all(
             "SELECT * FROM flows WHERE project=? AND wrapped=0 ORDER BY created_at DESC,id DESC LIMIT 100",
             &[Val::s(&id)],
@@ -82,12 +84,14 @@ pub(super) async fn flow(
 ) -> ApiResult {
     owned(&a, &h, &id).await?;
     let r: FlowRow =
-        a.db.fetch_optional(
-            "SELECT * FROM flows WHERE project=? AND id=?",
-            &[Val::s(&id), Val::s(&f)],
-        )
-        .await?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
+        a.db.read()
+            .await
+            .fetch_optional(
+                "SELECT * FROM flows WHERE project=? AND id=?",
+                &[Val::s(&id), Val::s(&f)],
+            )
+            .await?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
     let mut v = flow_json(&r);
     let bytes = tokio::fs::read(a.dir.join("captures").join(format!("{f}.json")))
         .await

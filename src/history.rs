@@ -359,36 +359,47 @@ pub(super) async fn history(
     }
     let page = f.page.unwrap_or(1).clamp(1, 1_000_000);
     let limit = f.limit.unwrap_or(50).clamp(1, 200);
-    let seq = a.backend.seq_col();
+    let backend = a.db.read().await.backend();
+    let seq = backend.seq_col();
     let max: (i64,) =
-        a.db.fetch_one(
-            &format!("SELECT COALESCE(MAX({seq}),0) FROM flows WHERE project=?"),
-            &[Val::s(&id)],
-        )
-        .await?;
+        a.db.read()
+            .await
+            .fetch_one(
+                &format!("SELECT COALESCE(MAX({seq}),0) FROM flows WHERE project=?"),
+                &[Val::s(&id)],
+            )
+            .await?;
     let snapshot = f.snapshot.unwrap_or(max.0).min(max.0).max(0);
     let mut where_sql = String::new();
     let mut args = Vec::new();
-    push_filters(&mut where_sql, &mut args, a.backend, &id, &f, snapshot);
+    push_filters(&mut where_sql, &mut args, backend, &id, &f, snapshot);
     let total: (i64,) =
-        a.db.fetch_one(&format!("SELECT COUNT(*) FROM flows{where_sql}"), &args)
+        a.db.read()
+            .await
+            .fetch_one(&format!("SELECT COUNT(*) FROM flows{where_sql}"), &args)
             .await?;
     let mut query_args = args.clone();
     query_args.push(Val::i(limit));
     query_args.push(Val::i((page - 1) * limit));
     let rows: Vec<FlowRow> = a
         .db
+        .read()
+        .await
         .fetch_all(
             &format!("SELECT * FROM flows{where_sql} ORDER BY created_at DESC,{seq} DESC LIMIT ? OFFSET ?"),
             &query_args,
         )
         .await?;
     // 状态聚合按方言改写：SQLite 可对布尔表达式直接求和，PostgreSQL 需 CASE。
-    let stats_sql = match a.backend {
+    let stats_sql = match backend {
         Backend::Sqlite => "SELECT COUNT(*) AS total,COALESCE(SUM(state IN ('connecting','active')),0) AS active,COALESCE(SUM(error<>'' OR status>=400),0) AS errors FROM flows WHERE project=? AND wrapped=0",
         Backend::Postgres => "SELECT COUNT(*) AS total,COALESCE(SUM(CASE WHEN state IN ('connecting','active') THEN 1 ELSE 0 END),0) AS active,COALESCE(SUM(CASE WHEN error<>'' OR status>=400 THEN 1 ELSE 0 END),0) AS errors FROM flows WHERE project=? AND wrapped=0",
     };
-    let stats: (i64, i64, i64) = a.db.fetch_one(stats_sql, &[Val::s(&id)]).await?;
+    let stats: (i64, i64, i64) =
+        a.db.read()
+            .await
+            .fetch_one(stats_sql, &[Val::s(&id)])
+            .await?;
     Ok(Json(
         json!({"items":rows.iter().map(flow_json).collect::<Vec<_>>(),"total":total.0,"page":page,"limit":limit,"snapshot":snapshot,"stats":{"total":stats.0,"active":stats.1,"errors":stats.2}}),
     ))
@@ -433,12 +444,14 @@ pub(super) async fn replay(
 ) -> ApiResult {
     owned(&a, &h, &id).await?;
     let source_row: ReplayRow =
-        a.db.fetch_optional(
-            "SELECT method,state,truncated FROM flows WHERE project=? AND id=?",
-            &[Val::s(&id), Val::s(&source)],
-        )
-        .await?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
+        a.db.read()
+            .await
+            .fetch_optional(
+                "SELECT method,state,truncated FROM flows WHERE project=? AND id=?",
+                &[Val::s(&id), Val::s(&source)],
+            )
+            .await?
+            .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
     let method: String = source_row.method;
     if matches!(method.as_str(), "CONNECT" | "SOCKS5")
         || source_row.state != "completed"
@@ -572,7 +585,7 @@ pub(super) async fn replay(
     )
     .await
     .map_err(anyhow::Error::from)?;
-    a.db.execute(
+    a.db.read().await.execute(
         "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,title,search_head,search_body) VALUES(?,?,?,?,?,?,?,?,?,'completed',?,?,?)",
         &[Val::s(&flow), Val::s(&id), Val::i(now()), Val::s(verb.as_str()), Val::s(url.as_str()), Val::i(status as i64), Val::i(began.elapsed().as_millis() as i64), Val::s(&error), Val::i(truncated as i64), Val::s(title), Val::s(search_head), Val::s(search_body)],
     )
