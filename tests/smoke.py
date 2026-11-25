@@ -109,6 +109,10 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert next(f for f in cflows if f['url'].endswith('/custom'))['title']==''
         detail=api(f'/projects/{custom["id"]}/flows/{titled["id"]}')
         assert 'User-Agent: curl' in detail['request'], detail['request'][:200]
+        # 报文格式对齐抓包工具：请求行含协议版本、头/正文恰好一个空行、响应行含原因短语
+        assert detail['request'].split('\n')[0].endswith(' HTTP/1.1'), detail['request'][:80]
+        assert '\n\n\n' not in detail['request'].split('\n\n',1)[0]+'\n', '请求头与正文间应恰一个空行'
+        assert detail['response'].startswith('HTTP/1.1 200 OK\n'), detail['response'][:60]
         assert 'Proxy-Authorization' not in detail['request'], 'proxy credentials leaked into request view'
         import urllib.parse
         def search(expr): return api(f'/projects/{custom["id"]}/history?q='+urllib.parse.quote(expr,safe=''))['total']

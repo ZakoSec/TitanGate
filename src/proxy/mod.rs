@@ -92,18 +92,31 @@ fn head_text(p: &Proxy, method: &str, raw_target: &str, headers: &HeaderMap) -> 
         None => format!("{method} {raw_target} HTTP/1.1\n{}", safe_headers(headers)),
     }
 }
-// 展示用请求头原文：剔除代理认证头，统一换行（lines() 兼容 \r\n）。
-fn render_head(raw: &str) -> String {
-    raw.lines()
+// 展示用请求头原文：剔除代理认证头，\r\n 统一为 \n。
+// 输出以单个换行结尾（头部块的收尾），调用方以「{head}\n{正文}」拼接，
+// 最终展示与 Yakit 一致：头部行之间恰好一个空行分隔正文。
+pub(super) fn render_head(raw: &str) -> String {
+    let kept: Vec<&str> = raw
+        .lines()
         .filter(|l| {
             !l.trim()
                 .to_ascii_lowercase()
                 .starts_with("proxy-authorization:")
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    let mut out = kept.join("\n");
+    // lines() 会吃掉全部尾部换行；窗口本以 \r\n\r\n 结尾时补一个空行，
+    // 而它产生的空行元素已贡献了一个 —— 两者合计恰好一个换行结尾。
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    if raw.ends_with("\r\n\r\n") || raw.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out
 }
 // CONNECT 隧道：项目开启 MITM 时解密，否则原样转发。
+// 头部名保持解析后的原样（http crate 小写）；仅在响应原文头部未捕获时作兜底。
 pub(super) fn safe_headers(h: &HeaderMap) -> String {
     h.iter()
         .filter(|(k, _)| k.as_str() != "proxy-authorization")

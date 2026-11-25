@@ -561,7 +561,15 @@ pub(super) async fn replay(
             }
             (
                 status,
-                format!("HTTP {status}\n{h}\n\n{}", String::from_utf8_lossy(&bytes)),
+                format!(
+                    "HTTP/1.1 {} {}\n{h}\n\n{}",
+                    status,
+                    axum::http::StatusCode::from_u16(status)
+                        .ok()
+                        .and_then(|s| s.canonical_reason())
+                        .unwrap_or(""),
+                    String::from_utf8_lossy(&bytes)
+                ),
                 error,
                 truncated,
             )

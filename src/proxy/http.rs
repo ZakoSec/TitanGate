@@ -1,6 +1,15 @@
 // 明文 HTTP 代理与 CONNECT 隧道（不解密分支）、公共转发内核。
 use super::capture::save_record;
 use super::mitm::mitm_connect;
+
+// 头/正文分隔符 \r\n\r\n 的位置（无则 None）。
+fn find_separator(buf: &[u8]) -> Option<usize> {
+    const SEP: &[u8] = b"\r\n\r\n";
+    if buf.len() < SEP.len() {
+        return None;
+    }
+    (0..=buf.len() - SEP.len()).find(|&i| &buf[i..i + SEP.len()] == SEP)
+}
 use super::{head_text, hop, proxy_ok, safe_headers, Proxy};
 use crate::*;
 use axum::extract::State;
@@ -173,6 +182,9 @@ pub(super) async fn forward_http(
             let project = p.project.clone();
             let task = tokio::spawn(async move {
                 let mut captured = Vec::new();
+                // 响应头原文窗口：从首个 \r\n\r\n 截取（含状态行），保留服务器原始大小写。
+                let mut head_block: Option<String> = None;
+                let mut head_len: usize = 0;
                 let mut total = 0;
                 let mut error = String::new();
                 while let Some(chunk) = stream.next().await {
@@ -180,6 +192,20 @@ pub(super) async fn forward_http(
                         total += bytes.len();
                         let count = (1024 * 1024 - captured.len()).min(bytes.len());
                         captured.extend_from_slice(&bytes[..count]);
+                        if head_block.is_none() {
+                            if let Some(i) = find_separator(&captured) {
+                                head_len = i + 4;
+                                head_block = Some(
+                                    String::from_utf8_lossy(&captured[..head_len])
+                                        .replace("\r\n", "\n")
+                                        .trim_end()
+                                        .to_string(),
+                                );
+                            } else if captured.len() > 64 * 1024 {
+                                // 超长仍无分隔符：放弃原文捕获，走解析兜底。
+                                head_block = Some(String::new());
+                            }
+                        }
                     } else if let Err(ref e) = chunk {
                         error = e.to_string();
                     }
@@ -189,15 +215,25 @@ pub(super) async fn forward_http(
                     }
                 }
                 let request = format!(
-                    "{head_text}\n\n{}",
+                    "{head_text}\n{}",
                     String::from_utf8_lossy(&request_prefix.lock().await)
                 );
-                let response = format!(
-                    "HTTP {}\n{}\n\n{}",
-                    status.as_u16(),
-                    safe_headers(&rh),
-                    String::from_utf8_lossy(&captured)
-                );
+                let response = match &head_block {
+                    Some(raw) if !raw.is_empty() => {
+                        // 原文头部 + captured 中跳过头部后的正文（head_len 含 \r\n\r\n）。
+                        format!(
+                            "{raw}\n\n{}",
+                            String::from_utf8_lossy(&captured[head_len..])
+                        )
+                    }
+                    _ => format!(
+                        "HTTP/1.1 {} {}\n{}\n\n{}",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or(""),
+                        safe_headers(&rh),
+                        String::from_utf8_lossy(&captured)
+                    ),
+                };
                 save_record(
                     &p,
                     &record_id,
@@ -229,7 +265,7 @@ pub(super) async fn forward_http(
             let message = format!("{:#}", anyhow::Error::new(e));
             // 上游失败也保留已收到的请求（MITM 场景下这是解密后的明文）。
             let request = format!(
-                "{head_text}\n\n{}",
+                "{head_text}\n{}",
                 String::from_utf8_lossy(&request_prefix.lock().await)
             );
             save_record(
