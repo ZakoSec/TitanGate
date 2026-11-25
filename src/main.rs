@@ -100,6 +100,7 @@ async fn main() -> Result<()> {
         database_locked: locked,
         dir: args.data_dir,
         key,
+        jwt_key: state::derive_jwt_key(&key),
         host: args.public_host,
         bind: args.proxy_bind,
         runs: Mutex::new(HashMap::new()),

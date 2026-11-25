@@ -122,7 +122,6 @@ pub(super) async fn switch_database(
         "ok":true,
         "database":backend.name(),
         "target":display_target(&selection, &a.dir),
-        "relogin":true,
         "bootstrapped":boot.is_some(),
         "admin_username":boot.as_ref().map(|b| b.0.clone()),
         "admin_password":boot.map(|b| b.1),

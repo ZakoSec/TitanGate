@@ -53,18 +53,7 @@ pub(super) async fn login(
             "用户名或密码错误".into(),
         ));
     }
-    let token = secret();
-    a.db.read()
-        .await
-        .execute(
-            "INSERT INTO sessions VALUES(?,?,?)",
-            &[
-                Val::s(&token),
-                Val::s(&input.username),
-                Val::i(now() + 86400),
-            ],
-        )
-        .await?;
+    let token = sign_session(&a, &input.username)?;
     Ok((
         [(
             "set-cookie",
@@ -77,24 +66,14 @@ pub(super) async fn login(
 pub(super) async fn me(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
     Ok(Json(json!({"username":auth(&a,&h).await?})))
 }
-pub(super) async fn logout(State(a): State<Shared>, h: HeaderMap) -> Result<Response, ApiError> {
-    auth(&a, &h).await?;
-    if let Some(c) = h.get("cookie").and_then(|v| v.to_str().ok()) {
-        for t in c.split(';') {
-            if let Some(t) = t.trim().strip_prefix("tg_session=") {
-                a.db.read()
-                    .await
-                    .execute("DELETE FROM sessions WHERE token=?", &[Val::s(t)])
-                    .await?;
-            }
-        }
-    }
-    Ok((
+// JWT 无服务端状态：登出即客户端弃置 Cookie（令牌本身到 TTL 自然失效）。
+pub(super) async fn logout() -> Response {
+    (
         [(
             "set-cookie",
             "tg_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
         )],
         Json(json!({"ok":true})),
     )
-        .into_response())
+        .into_response()
 }

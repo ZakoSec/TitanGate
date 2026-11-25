@@ -247,23 +247,19 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             assert port_open(project['http_port']), '前置：项目代理应在监听'
             alt=str(pathlib.Path(directory)/'alt.sqlite')
             sw=api('/system/database',{'kind':'sqlite','path':alt})
-            assert sw['database']=='sqlite' and sw['relogin'] and sw['bootstrapped'] and sw['admin_password'], sw
+            assert sw['database']=='sqlite' and sw['bootstrapped'] and sw['admin_password'], sw
             assert sw['admin_password']=='env-smoke-pass-9', sw  # 空库重建沿用 .env 默认账密
             for _ in range(30):
                 if not port_open(project['http_port']): break
                 time.sleep(.1)
             assert not port_open(project['http_port']), '切换后代理监听应已停止'
-            try: api('/projects'); raise AssertionError('切换后旧会话仍有效')
-            except urllib.error.HTTPError as e: assert e.code==401
+            assert api('/projects')==[], 'JWT 会话应跨库保持并看到空项目列表'  # 会话不落库，切换后保持登录
             env_text=(pathlib.Path(directory)/'.env').read_text()
             assert f'DATABASE_URL={alt}' in env_text, env_text  # 选择写入 .env
-            api('/login',admin)  # 用重建的管理员（.env 账密）登录空库
-            assert api('/projects')==[]
             api('/projects',{'name':'alt-only','port':18441})
-            # 切回默认库：项目与期望运行状态恢复，alt 库项目不在此库
+            # 切回默认库：项目与期望运行状态恢复，alt 库项目不在此库（会话全程未重建）
             sw2=api('/system/database',{'kind':'sqlite','path':''})
             assert not sw2['bootstrapped'], sw2
-            api('/login',admin)
             plist=api('/projects')
             assert any(p['id']==pid for p in plist) and not any(p['name']=='alt-only' for p in plist), plist
             for _ in range(30):

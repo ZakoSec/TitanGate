@@ -166,14 +166,13 @@ createApp({
       try {
         m.result = await api('/system/database', {method: 'POST', body: JSON.stringify(body)});
         notify(m.result.locked
-          ? '已切换（启动参数指定了数据库，重启后将恢复；请重新登录）'
-          : '已切换数据库，请重新登录');
+          ? '已切换（启动参数指定了数据库，重启后将恢复）'
+          : '已切换数据库');
       } catch (e) { notify(e.message, 'err'); }
       finally { m.busy = false; }
     }
     async function afterDbSwitch() {
-      try { await api('/logout', {method: 'POST'}); } catch { /* 会话已随切换失效 */ }
-      location.reload();
+      location.reload(); // 刷新以加载新库的项目列表
     }
     function copyDbCreds() {
       const r = dbModal.value.result;
@@ -372,7 +371,7 @@ createApp({
                 <p class="fs-hint">连接信息同时写入数据目录 .env 的 DATABASE_URL（启动参数 --database 优先于 .env）。</p>
               </template>
             </div>
-            <div class="alert warn">⚠ 切换将停止全部代理监听并中断所有活动连接；期望运行的项目会在切换完成后自动恢复。切换后当前登录立即失效，需重新登录。</div>
+            <div class="alert warn">⚠ 切换将停止全部代理监听并中断所有活动连接；期望运行的项目会在切换完成后自动恢复。</div>
             <div v-if="dbModal.info && dbModal.info.locked" class="alert warn">⚠ 启动参数 --database 指定了数据库：切换仅本次运行有效，重启后恢复为启动参数指定的库。</div>
           </template>
           <template v-else>
@@ -381,9 +380,9 @@ createApp({
               <p class="dim">目标库为空库，已自动创建管理员（凭据已写入 bootstrap/admin.txt）：</p>
               <div class="cred-row"><span class="cred-k">用户名</span><code>{{dbModal.result.admin_username}}</code></div>
               <div class="cred-row"><span class="cred-k">密码</span><code>{{dbModal.result.admin_password}}</code></div>
-              <p class="dim">请立即复制保存，稍后使用它重新登录。</p>
+              <p class="dim">请立即复制保存，下次登录该库时使用。</p>
             </template>
-            <p v-else class="dim">请使用该数据库原有的账号重新登录。</p>
+            <p v-else class="dim">当前登录在新库中保持有效（会话由本机密钥签发，不随数据库切换失效）。</p>
           </template>
         </div>
         <div class="m-foot">
@@ -393,7 +392,7 @@ createApp({
           </template>
           <template v-else>
             <button class="btn ghost" @click="copyDbCreds">复制凭据</button>
-            <button class="btn acc" @click="afterDbSwitch">重新登录</button>
+            <button class="btn acc" @click="afterDbSwitch">完成</button>
           </template>
         </div>
       </div>

@@ -281,7 +281,6 @@ pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Resul
 /// 整数列在 PostgreSQL 侧统一使用 BIGINT（代码按 i64 读取）；seq 为历史游标列。
 const SQLITE_BASELINE: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,username TEXT NOT NULL,expires INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port INTEGER UNIQUE NOT NULL,socks_port INTEGER UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired INTEGER NOT NULL DEFAULT 0,mitm INTEGER NOT NULL DEFAULT 1,bind_addr TEXT)",
     "CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,project TEXT NOT NULL,created_at INTEGER NOT NULL,method TEXT NOT NULL,url TEXT NOT NULL,status INTEGER NOT NULL,duration_ms INTEGER NOT NULL,error TEXT NOT NULL,truncated INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'completed',wrapped INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS flows_project_time ON flows(project,created_at DESC,id DESC)",

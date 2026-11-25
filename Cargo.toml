@@ -29,3 +29,4 @@ tokio-rustls = "0.26"
 rustls = { version = "0.23", features = ["ring"] }
 ring = "0.17"
 time = "0.3"
+jsonwebtoken = "9"

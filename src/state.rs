@@ -38,6 +38,8 @@ pub(crate) struct App {
     pub(crate) database_locked: bool,
     pub(crate) dir: PathBuf,
     pub(crate) key: [u8; 32],
+    // 登录令牌（JWT）签名密钥：由 master.key 派生，不落库；切换数据库后既有登录保持有效。
+    pub(crate) jwt_key: [u8; 32],
     pub(crate) host: String,
     pub(crate) bind: String,
     pub(crate) runs: Mutex<HashMap<String, Vec<JoinHandle<()>>>>,
@@ -112,6 +114,41 @@ pub(crate) fn decrypt(a: &App, p: &str) -> Result<String> {
         .map_err(|_| anyhow::anyhow!("decryption"))?;
     Ok(String::from_utf8(bytes)?)
 }
+// —— 登录令牌（JWT，HS256）—— //
+// 会话不落库：签名密钥由 master.key 经 HKDF 派生，切换数据库后既有登录保持有效。
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionClaims {
+    pub(crate) sub: String, // username
+    pub(crate) exp: i64,
+}
+// 从 master.key 派生独立的令牌签名密钥（域分隔，不复用加密密钥）。
+pub(crate) fn derive_jwt_key(master: &[u8; 32]) -> [u8; 32] {
+    let mut okm = [0u8; 32];
+    ring::hkdf::Prk::new_less_safe(ring::hkdf::HKDF_SHA256, master)
+        .expand(&[b"titangate/session/jwt"], ring::hkdf::HKDF_SHA256)
+        .expect("hkdf")
+        .fill(&mut okm)
+        .expect("hkdf");
+    okm
+}
+pub(crate) fn sign_session(a: &App, username: &str) -> Result<String> {
+    let claims = SessionClaims {
+        sub: username.to_string(),
+        exp: now() + 86400,
+    };
+    let header = jsonwebtoken::Header::default(); // HS256
+    let key = jsonwebtoken::EncodingKey::from_secret(&a.jwt_key);
+    Ok(jsonwebtoken::encode(&header, &claims, &key)?)
+}
+// 验签并取出用户名；纯凭据校验不查库（TTL 24h，边缘情况见设计说明）。
+pub(crate) fn verify_session(a: &App, token: &str) -> Result<String> {
+    let key = jsonwebtoken::DecodingKey::from_secret(&a.jwt_key);
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.validate_exp = true;
+    validation.leeway = 0;
+    let data = jsonwebtoken::decode::<SessionClaims>(token, &key, &validation)?;
+    Ok(data.claims.sub)
+}
 pub(crate) async fn auth(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
     let token = h
         .get("cookie")
@@ -121,16 +158,7 @@ pub(crate) async fn auth(a: &App, h: &HeaderMap) -> Result<String, ApiError> {
                 .find_map(|c| c.trim().strip_prefix("tg_session="))
         })
         .unwrap_or("");
-    let row: Option<(String,)> =
-        a.db.read()
-            .await
-            .fetch_optional(
-                "SELECT username FROM sessions WHERE token=? AND expires>?",
-                &[Val::s(token), Val::i(now())],
-            )
-            .await?;
-    row.map(|r| r.0)
-        .ok_or(ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()))
+    verify_session(a, token).map_err(|_| ApiError(StatusCode::UNAUTHORIZED, "请先登录".into()))
 }
 pub(crate) async fn owned(a: &App, h: &HeaderMap, id: &str) -> Result<(), ApiError> {
     let owner = auth(a, h).await?;
