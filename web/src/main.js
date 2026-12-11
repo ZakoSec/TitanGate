@@ -12,7 +12,7 @@ createApp({
     let toastTimer = null;
     const login = ref({username: 'admin', password: ''}), loginBusy = ref(false), loginErr = ref('');
     const projModal = ref({open: false, mode: 'create', id: '', busy: false});
-    const form = ref({name: '', description: '', port: '', bind: '', username: '', password: ''}), formErr = ref('');
+    const form = ref({name: '', description: '', port: '', bind: '', connectHost: '', username: '', password: ''}), formErr = ref('');
     const del = ref({open: false, project: null, busy: false});
     const sideMini = ref(localStorage.getItem('tg-side') === '1');
     const toggling = ref(false);
@@ -38,12 +38,12 @@ createApp({
       finally { loginBusy.value = false; }
     }
     function openCreate() {
-      form.value = {name: '', description: '', port: '', bind: '', username: '', password: ''};
+      form.value = {name: '', description: '', port: '', bind: '', connectHost: '', username: '', password: ''};
       formErr.value = '';
       projModal.value = {open: true, mode: 'create', id: '', busy: false};
     }
     function startEdit(p) {
-      form.value = {name: p.name, description: p.description || '', port: String(p.http_port), bind: '', username: p.username, password: ''};
+      form.value = {name: p.name, description: p.description || '', port: String(p.http_port), bind: '', connectHost: p.host || '', username: p.username, password: ''};
       formErr.value = '';
       projModal.value = {open: true, mode: 'edit', id: p.id, busy: false};
     }
@@ -65,6 +65,7 @@ createApp({
             description: form.value.description,
             ...(form.value.port.trim() ? {port} : {}),
             ...(form.value.bind.trim() ? {bind: form.value.bind.trim()} : {}),
+            connectHost: form.value.connectHost.trim(),
             ...(form.value.username.trim() ? {username: form.value.username.trim()} : {}),
             ...(form.value.password ? {password: form.value.password} : {}),
           })});
@@ -78,6 +79,7 @@ createApp({
             description: form.value.description,
             port,
             bind: form.value.bind.trim(),
+            connectHost: form.value.connectHost.trim(),
             username: form.value.username.trim(),
             ...(form.value.password ? {password: form.value.password} : {}),
           })});
@@ -296,10 +298,11 @@ createApp({
             <div class="fs-grid">
               <div><label class="lab">代理端口</label><input class="inp mono" v-model="form.port" inputmode="numeric" :placeholder="projModal.mode === 'create' ? '如 8080' : '当前端口'" maxlength="5"></div>
               <div><label class="lab">监听地址</label><input class="inp mono" v-model="form.bind" maxlength="45" placeholder="默认 0.0.0.0，留空跟随全局"></div>
+              <div><label class="lab">接入地址</label><input class="inp mono" v-model="form.connectHost" maxlength="253" placeholder="如 192.168.1.10，留空跟随全局" title="复制代理配置时使用的地址（IP 或域名），不影响实际监听"></div>
               <div><label class="lab">用户名</label><input class="inp mono" v-model="form.username" maxlength="64" :placeholder="projModal.mode === 'create' ? 'tg_ 前缀自动生成' : '当前用户名'"></div>
               <div><label class="lab">密码</label><input class="inp mono" v-model="form.password" maxlength="128" :placeholder="projModal.mode === 'create' ? '随机生成' : '不修改'"></div>
             </div>
-            <p class="fs-hint">监听地址填合法 IP（0.0.0.0 对外、127.0.0.1 仅本机）；用户名限字母数字与 . _ -；密码为可见字符且不含 : @ / \。端口同时服务 HTTP(S) 代理与 SOCKS5。{{projModal.mode === 'edit' ? '运行中的项目保存后将自动重启监听。' : ''}}</p>
+            <p class="fs-hint">监听地址填合法 IP（0.0.0.0 对外、127.0.0.1 仅本机）；接入地址是复制配置时展示给工具的主机（IP/域名，留空跟随全局）；用户名限字母数字与 . _ -；密码为可见字符且不含 : @ / \。端口同时服务 HTTP(S) 代理与 SOCKS5。{{projModal.mode === 'edit' ? '运行中的项目保存后将自动重启监听。' : ''}}</p>
           </div>
           <div v-if="formErr" class="alert err">{{formErr}}</div>
         </div>

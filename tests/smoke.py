@@ -115,6 +115,20 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api(f'/projects/{custom["id"]}/start',{})
         target0=f'http://127.0.0.1:{server.server_port}/custom'
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
+        # 接入地址：项目级 connect_host 决定复制地址与提示词
+        chost=api('/projects',{'name':'CustomHost','port':18224,'connect_host':'10.10.0.8'})
+        chc=api(f'/projects/{chost["id"]}/credentials',{})
+        assert ':18224' in chc['http'] and '@10.10.0.8:18224' in chc['http'], chc['http']
+        assert '@10.10.0.8:18224' in chc['socks'], chc['socks']
+        assert 'export http_proxy=' in chc['prompt'] and '10.10.0.8' in chc['prompt'], chc['prompt'][:120]
+        api(f'/projects/{chost["id"]}/settings',{'connect_host':'pve.lan.example'})
+        chc2=api(f'/projects/{chost["id"]}/credentials',{})
+        assert '@pve.lan.example:18224' in chc2['http'], chc2['http']
+        lst=next(p for p in api('/projects') if p['id']==chost['id'])
+        assert lst['host']=='pve.lan.example', lst
+        try:
+            api('/projects',{'name':'BadHost','connect_host':'bad host!'}); raise AssertionError('bad connect_host accepted')
+        except urllib.error.HTTPError as e: assert e.code==400
         # 页面标题、报文头原始大小写与多维搜索（u/t/h/b/m/s，&& || !）
         subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],f'http://127.0.0.1:{server.server_port}/html'],capture_output=True,check=True)
         time.sleep(.3)

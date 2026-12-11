@@ -200,7 +200,8 @@ export const FlowView = {
       </div>
       <div class="m-foot">
         <button class="btn ghost" @click="conn.open = false">关闭</button>
-        <button v-if="conn.data" class="btn acc" @click="copyIt(conn.data.instructions, '完整连接说明已复制')">复制完整说明</button>
+        <button v-if="conn.data" class="btn ghost" @click="copyIt(conn.data.instructions, '完整连接说明已复制')">复制完整说明</button>
+        <button v-if="conn.data" class="btn acc" @click="copyIt(conn.data.prompt, 'Agent 接入提示词已复制')">复制提示词</button>
       </div>
     </div>
   </div>

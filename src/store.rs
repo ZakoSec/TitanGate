@@ -196,6 +196,7 @@ pub(super) struct ProjectRow {
     pub(super) password: String,
     pub(super) mitm: i64,
     pub(super) bind_addr: Option<String>,
+    pub(super) connect_host: Option<String>,
 }
 pub(super) struct FlowRow {
     pub(super) state: String,
@@ -215,7 +216,7 @@ pub(super) struct ReplayRow {
     pub(super) truncated: i64,
 }
 
-dual_row!(ProjectRow { id: String, owner: String, name: String, description: String, http_port: i64, socks_port: i64, username: String, password: String, mitm: i64, bind_addr: Option<String> });
+dual_row!(ProjectRow { id: String, owner: String, name: String, description: String, http_port: i64, socks_port: i64, username: String, password: String, mitm: i64, bind_addr: Option<String>, connect_host: Option<String> });
 dual_row!(FlowRow {
     state: String,
     id: String,
@@ -359,14 +360,14 @@ pub(super) async fn connect(database: &str, data_dir: &std::path::Path) -> Resul
 /// 整数列在 PostgreSQL 侧统一使用 BIGINT（代码按 i64 读取）；seq 为历史游标列。
 const SQLITE_BASELINE: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port INTEGER UNIQUE NOT NULL,socks_port INTEGER UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired INTEGER NOT NULL DEFAULT 0,mitm INTEGER NOT NULL DEFAULT 1,bind_addr TEXT)",
+    "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port INTEGER UNIQUE NOT NULL,socks_port INTEGER UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired INTEGER NOT NULL DEFAULT 0,mitm INTEGER NOT NULL DEFAULT 1,bind_addr TEXT,connect_host TEXT)",
     "CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,project TEXT NOT NULL,created_at INTEGER NOT NULL,method TEXT NOT NULL,url TEXT NOT NULL,status INTEGER NOT NULL,duration_ms INTEGER NOT NULL,error TEXT NOT NULL,truncated INTEGER NOT NULL,state TEXT NOT NULL DEFAULT 'completed',wrapped INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS flows_project_time ON flows(project,created_at DESC,id DESC)",
 ];
 const PG_BASELINE: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY,password TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,username TEXT NOT NULL,expires BIGINT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,seq BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port BIGINT UNIQUE NOT NULL,socks_port BIGINT UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired BIGINT NOT NULL DEFAULT 0,mitm BIGINT NOT NULL DEFAULT 1,bind_addr TEXT)",
+    "CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,seq BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,owner TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL,http_port BIGINT UNIQUE NOT NULL,socks_port BIGINT UNIQUE NOT NULL,username TEXT UNIQUE NOT NULL,password TEXT NOT NULL,desired BIGINT NOT NULL DEFAULT 0,mitm BIGINT NOT NULL DEFAULT 1,bind_addr TEXT,connect_host TEXT)",
     "CREATE TABLE IF NOT EXISTS flows(id TEXT PRIMARY KEY,seq BIGINT GENERATED ALWAYS AS IDENTITY UNIQUE,project TEXT NOT NULL,created_at BIGINT NOT NULL,method TEXT NOT NULL,url TEXT NOT NULL,status BIGINT NOT NULL,duration_ms BIGINT NOT NULL,error TEXT NOT NULL,truncated BIGINT NOT NULL,state TEXT NOT NULL DEFAULT 'completed',wrapped BIGINT NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS flows_project_time ON flows(project,created_at DESC,id DESC)",
     "CREATE INDEX IF NOT EXISTS flows_project_cursor ON flows(project,created_at DESC,seq DESC)",
@@ -410,10 +411,18 @@ const V3_COLUMNS: &[(&str, &str, &str, &str)] = &[
         "search_title TEXT NOT NULL DEFAULT ''",
     ),
 ];
+/// 版本 4：项目级接入地址（复制代理地址用），空=跟随全局 --public-host。
+const V4_COLUMNS: &[(&str, &str, &str, &str)] = &[(
+    "projects",
+    "connect_host",
+    "connect_host TEXT",
+    "connect_host TEXT",
+)];
 const MIGRATIONS: &[(i64, &[&str], &[&str], &[(&str, &str, &str, &str)])] = &[
     (1, SQLITE_BASELINE, PG_BASELINE, &[]),
     (2, &[], &[], V2_COLUMNS),
     (3, &[], &[], V3_COLUMNS),
+    (4, &[], &[], V4_COLUMNS),
 ];
 
 /// v0.1 时代靠启动时 PRAGMA 补列的基线列：(表, 列, SQLite 定义, PG 定义)。

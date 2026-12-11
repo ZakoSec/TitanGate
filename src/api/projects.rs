@@ -21,7 +21,7 @@ pub(super) async fn projects(State(a): State<Shared>, h: HeaderMap) -> ApiResult
         )
         .await?;
     let runs = a.runs.lock().await;
-    Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.id,"name":r.name,"description":r.description,"http_port":r.http_port,"socks_port":r.socks_port,"username":r.username,"host":a.host,"running":runs.contains_key(&r.id),"mitm":r.mitm!=0,"bind":effective_bind(&a,&r.bind_addr)})).collect())))
+    Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.id,"name":r.name,"description":r.description,"http_port":r.http_port,"socks_port":r.socks_port,"username":r.username,"host":effective_host(&a,&r.connect_host),"running":runs.contains_key(&r.id),"mitm":r.mitm!=0,"bind":effective_bind(&a,&r.bind_addr)})).collect())))
 }
 #[derive(Deserialize)]
 pub(super) struct NewProject {
@@ -36,10 +36,30 @@ pub(super) struct NewProject {
     password: Option<String>,
     #[serde(default)]
     bind: Option<String>,
+    #[serde(default)]
+    connect_host: Option<String>,
 }
 // 监听地址：合法 IP；空串或 None 表示跟随全局 --proxy-bind。
 pub(super) fn valid_bind(s: &str) -> bool {
     s.parse::<std::net::IpAddr>().is_ok()
+}
+// 项目级接入地址：复制代理地址所用主机；空=跟随全局 --public-host。
+// 校验宽松：允许 IP 或域名（不强制解析），端口由项目自身决定。
+pub(super) fn valid_connect_host(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 253
+        && t.split(':').count() <= 2
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_[]:".contains(c))
+}
+pub(super) fn effective_host(a: &App, stored: &Option<String>) -> String {
+    stored
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| a.host.clone())
 }
 pub(super) fn effective_bind(a: &App, stored: &Option<String>) -> String {
     stored
@@ -129,6 +149,23 @@ pub(super) async fn create(
         None => secret(),
     };
     let password = encrypt(&a, &plain)?;
+    let connect_host = match &p.connect_host {
+        Some(h) => {
+            let h = h.trim();
+            if !h.is_empty() && !valid_connect_host(h) {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "接入地址需为 IP 或域名（可含端口）".into(),
+                ));
+            }
+            if h.is_empty() {
+                None
+            } else {
+                Some(h.to_string())
+            }
+        }
+        None => None,
+    };
     let bind = match &p.bind {
         Some(b) => {
             let b = b.trim();
@@ -147,8 +184,8 @@ pub(super) async fn create(
         None => None,
     };
     db.execute(
-        "INSERT INTO projects(id,owner,name,description,http_port,socks_port,username,password,bind_addr) VALUES(?,?,?,?,?,?,?,?,?)",
-        &[Val::s(&id), Val::s(owner), Val::s(&p.name), Val::s(&p.description), Val::i(port), Val::i(port), Val::s(&username), Val::s(password), Val::OptS(bind.clone())],
+        "INSERT INTO projects(id,owner,name,description,http_port,socks_port,username,password,bind_addr,connect_host) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        &[Val::s(&id), Val::s(owner), Val::s(&p.name), Val::s(&p.description), Val::i(port), Val::i(port), Val::s(&username), Val::s(password), Val::OptS(bind.clone()), Val::OptS(connect_host.clone())],
     ).await.map_err(|e| {
         if e.to_string().to_lowercase().contains("unique") {
             ApiError(StatusCode::CONFLICT, "端口或用户名已被占用".into())
@@ -157,7 +194,7 @@ pub(super) async fn create(
         }
     })?;
     Ok(Json(
-        json!({"id":id,"name":p.name,"description":p.description,"http_port":port,"socks_port":port,"username":username,"host":a.host,"running":false,"mitm":true,"bind":effective_bind(&a,&bind)}),
+        json!({"id":id,"name":p.name,"description":p.description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":false,"mitm":true,"bind":effective_bind(&a,&bind)}),
     ))
 }
 async fn used_username_exists(db: &Db, username: &str) -> Result<bool, ApiError> {
@@ -182,19 +219,32 @@ pub(super) async fn credentials(
     let user = r.username;
     let password = decrypt(&a, &r.password)?;
     let port = r.http_port;
+    // 接入地址：项目级 connect_host 优先，缺省跟随全局 --public-host
+    let host = effective_host(&a, &r.connect_host);
+    let host_disp = host.split(':').next().unwrap_or(&host).to_string();
     let mut http =
-        url::Url::parse(&format!("http://{}:{}", a.host, port)).map_err(anyhow::Error::from)?;
+        url::Url::parse(&format!("http://{}:{}", host, port)).map_err(anyhow::Error::from)?;
     http.set_username(&user).ok();
     http.set_password(Some(&password)).ok();
     let mut socks =
-        url::Url::parse(&format!("socks5h://{}:{}", a.host, port)).map_err(anyhow::Error::from)?;
+        url::Url::parse(&format!("socks5h://{}:{}", host, port)).map_err(anyhow::Error::from)?;
     socks.set_username(&user).ok();
     socks.set_password(Some(&password)).ok();
     let http = http.to_string().trim_end_matches('/').to_string();
     let socks = socks.to_string().trim_end_matches('/').to_string();
-    Ok(Json(
-        json!({"http":http,"socks":socks,"instructions":format!("HTTP/HTTPS 代理: {http}\nSOCKS5 代理: {socks}\n两种协议使用同一端口与凭据。\n用户名: {user}\n密码: {password}\nHTTPS 解密默认开启，客户端需先导入网关根证书（管理台右上角「CA 证书」）。" )}),
-    ))
+    let instructions = format!(
+        "HTTP/HTTPS 代理: {http}\nSOCKS5 代理: {socks}\n两种协议使用同一端口与凭据。\n用户名: {user}\n密码: {password}\nHTTPS 解密默认开启，客户端需先导入网关根证书（管理台右上角「CA 证书」）。"
+    );
+    // Agent 接入提示词：环境变量优先、可直接粘贴给终端类 agent 一键生效。
+    let prompt = format!(
+        "请为当前 shell 配置 HTTP/HTTPS 与 SOCKS5 流量代理（后续所有网络请求都经该网关转发）：\n\n```\nexport http_proxy=\"{http}\"\nexport https_proxy=\"{http}\"\nexport HTTP_PROXY=\"{http}\"\nexport HTTPS_PROXY=\"{http}\"\nexport all_proxy=\"{socks}\"\nexport ALL_PROXY=\"{socks}\"\nexport NO_PROXY=\"localhost,127.0.0.1\"\n```\n\n要点：\n- 主机 {host_disp}，端口 {port}，HTTP(S) 与 SOCKS5 同端口同凭据；\n- 若某工具不吃环境变量，请在其代理设置中填上述地址（如 curl 用 `-x {http}`，Git 用 `git config --global http.proxy {http}`）；\n- 不要代理本地回环地址（NO_PROXY 已含）；\n- 验证：执行 `curl -x {http} http://example.com/` 应返回 200 页面内容。"
+    );
+    Ok(Json(json!({
+        "http":http,
+        "socks":socks,
+        "instructions":instructions,
+        "prompt":prompt,
+    })))
 }
 #[derive(Deserialize)]
 pub(super) struct Settings {
@@ -212,6 +262,8 @@ pub(super) struct Settings {
     password: Option<String>,
     #[serde(default)]
     bind: Option<String>,
+    #[serde(default)]
+    connect_host: Option<String>,
 }
 pub(super) fn valid_username(u: &str) -> bool {
     !u.is_empty()
@@ -243,6 +295,7 @@ pub(super) async fn settings(
     let mut username: String = row.username;
     let mut mitm: bool = row.mitm != 0;
     let mut bind: Option<String> = row.bind_addr;
+    let mut connect_host: Option<String> = row.connect_host;
     let mut password_changed = false;
     if let Some(n) = &s.name {
         if n.trim().is_empty() || n.len() > 300 {
@@ -323,6 +376,20 @@ pub(super) async fn settings(
             Some(b.to_string())
         };
     }
+    if let Some(h) = &s.connect_host {
+        let h = h.trim();
+        if !h.is_empty() && !valid_connect_host(h) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "接入地址需为 IP 或域名（可含端口）".into(),
+            ));
+        }
+        connect_host = if h.is_empty() {
+            None
+        } else {
+            Some(h.to_string())
+        };
+    }
     let mut password_cipher: Option<String> = None;
     if let Some(w) = &s.password {
         if !valid_password(w) {
@@ -344,8 +411,8 @@ pub(super) async fn settings(
         }
     }
     db.execute(
-        "UPDATE projects SET name=?,description=?,http_port=?,socks_port=?,username=?,mitm=?,bind_addr=? WHERE id=?",
-        &[Val::s(&name), Val::s(&description), Val::i(port), Val::i(port), Val::s(&username), Val::i(mitm as i64), Val::OptS(bind.clone()), Val::s(&id)],
+        "UPDATE projects SET name=?,description=?,http_port=?,socks_port=?,username=?,mitm=?,bind_addr=?,connect_host=? WHERE id=?",
+        &[Val::s(&name), Val::s(&description), Val::i(port), Val::i(port), Val::s(&username), Val::i(mitm as i64), Val::OptS(bind.clone()), Val::OptS(connect_host.clone()), Val::s(&id)],
     ).await?;
     if password_changed {
         db.execute(
@@ -360,7 +427,7 @@ pub(super) async fn settings(
             .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
     }
     Ok(Json(
-        json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":a.host,"running":running,"mitm":mitm,"bind":effective_bind(&a,&bind)}),
+        json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":running,"mitm":mitm,"bind":effective_bind(&a,&bind)}),
     ))
 }
 // 删除项目：停止监听、清理流量记录与抓包文件。
