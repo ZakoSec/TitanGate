@@ -114,22 +114,13 @@ export const FlowView = {
         <span class="d-dur mono">{{detail.duration_ms}} ms</span>
         <div class="d-actions">
           <button class="btn sm acc-o" :disabled="!replayable(detail) || detailLoading" @click="openReplay(detail)">↻ 重放</button>
-          <button class="btn sm ghost" @click="copyIt(detail.request, '请求报文已复制')">复制请求</button>
           <button class="btn sm ghost" @click="copyIt(toCurl(detail.url, detail.request || ''), 'cURL 已复制')">cURL</button>
           <button class="btn sm ghost" @click="detail = null">✕</button>
         </div>
       </div>
       <div v-if="detail.error" class="d-err mono" :title="detail.error">⚠ {{detail.error}}</div>
-      <div class="d-tabs">
-        <button :class="{on: tab === 'req'}" @click="tab = 'req'">请求报文</button>
-        <button :class="{on: tab === 'res'}" @click="tab = 'res'">响应报文</button>
-        <button :class="{on: tab === 'info'}" @click="tab = 'info'">概览</button>
-        <span v-if="detail.truncated" class="d-trunc">正文已截断，仅保留前 1 MiB</span>
-      </div>
       <div class="d-body">
-        <pre v-if="tab === 'req'" v-html="fmtPacket(detail.request)"></pre>
-        <pre v-else-if="tab === 'res'" v-html="fmtPacket(detail.response)"></pre>
-        <div v-else class="d-info">
+        <div class="d-info">
           <div class="di-row"><span>时间</span><b>{{fmtDate(detail.created_at)}}</b></div>
           <div class="di-row"><span>方法</span><b>{{detail.method}}</b></div>
           <div class="di-row"><span>URL</span><b class="mono">{{detail.url}}</b></div>
@@ -137,7 +128,21 @@ export const FlowView = {
           <div class="di-row"><span>耗时</span><b>{{detail.duration_ms}} ms</b></div>
           <div class="di-row"><span>情况</span><b>{{STATE_TXT[detail.state] || detail.state}}</b></div>
           <div class="di-row"><span>错误</span><b>{{detail.error || '无'}}</b></div>
-          <div class="di-row"><span>记录 ID</span><b class="mono">{{detail.id}}</b></div>
+        </div>
+        <div class="pkt-sec">
+          <div class="pkt-sec-head">
+            <span class="pkt-title">请求报文</span>
+            <span class="pkt-act" @click="copyIt(detail.request, '请求报文已复制')">复制</span>
+          </div>
+          <pre v-html="fmtPacket(detail.request)"></pre>
+        </div>
+        <div class="pkt-sec">
+          <div class="pkt-sec-head">
+            <span class="pkt-title">响应报文</span>
+            <span v-if="detail.truncated" class="d-trunc">正文已截断，仅保留前 1 MiB</span>
+            <span class="pkt-act" @click="copyIt(detail.response, '响应报文已复制')">复制</span>
+          </div>
+          <pre v-html="fmtPacket(detail.response)"></pre>
         </div>
       </div>
     </div>
@@ -200,7 +205,7 @@ export const FlowView = {
     const auto = ref(true), loading = ref(false), alertMsg = ref('');
     let snap = null, reqId = 0, debounce = null;
 
-    const detail = ref(null), detailLoading = ref(false), tab = ref('req');
+    const detail = ref(null), detailLoading = ref(false);
     const conn = ref({open: false, data: null, showPw: false, busy: false});
     const rp = ref({open: false, url: '', request: '', busy: false, error: '', result: null, sourceId: ''});
 
@@ -259,7 +264,6 @@ export const FlowView = {
 
     async function show(f) {
       detail.value = {...f};
-      tab.value = 'req';
       detailLoading.value = true;
       try { detail.value = await api('/projects/' + props.project.id + '/flows/' + f.id); }
       catch (e) { alertMsg.value = e.message; }
@@ -366,7 +370,7 @@ export const FlowView = {
     return {
       live,
       items, total, stats, page, pages, limit, q, fMethod, fStatus, fState, auto, loading, alertMsg, hasFilter,
-      detail, detailLoading, tab, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
+      detail, detailLoading, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
       credUser: computed(() => httpC.value.user), credPass: computed(() => httpC.value.pass),
       load, apply, go, backLatest, clearFilters, show, replayable, openReplay, sendReplay, openConn, copyIt,
       fmtPacket, mcls, scls, STATE_TXT, toCurl, fmtTime, fmtDate, hostOf, pathOf,

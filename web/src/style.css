@@ -332,13 +332,18 @@ tr:hover .rowbtn { opacity: 1; }
 .d-dur { color: var(--mut); font-size: 11px; }
 .d-actions { display: flex; gap: 6px; }
 .d-err { padding: 6px 12px; background: rgba(240, 100, 106, .08); color: var(--red2); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-bottom: 1px solid var(--line); }
-.d-tabs { display: flex; align-items: center; gap: 2px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); }
-.d-tabs button { cursor: pointer; background: transparent; border: none; border-bottom: 2px solid transparent; color: var(--mut); font: 12px var(--sans); padding: 6px 12px; }
-.d-tabs button:hover { color: var(--txt2); }
-.d-tabs button.on { color: var(--acc2); border-bottom-color: var(--acc); }
 .d-trunc { margin-left: auto; font-size: 11px; color: var(--orange); }
+.pkt-sec .d-trunc { margin-left: 0; }
+/* 详情体：概览置顶 + 上下两个报文分区（Yakit 式上下排列） */
 .d-body { flex: 1; overflow: auto; min-height: 0; }
-.d-body pre { margin: 0; padding: 14px 16px; font: 12px/1.75 var(--mono); white-space: pre-wrap; word-break: break-all; }
+.d-body pre { margin: 0; padding: 10px 14px; font: 12px/1.7 var(--mono); white-space: pre-wrap; word-break: break-all; }
+.d-info { padding: 6px 14px; background: var(--panel2); border-bottom: 1px solid var(--line); }
+.d-info .di-row { padding: 4px 0; border-bottom: none; }
+.pkt-sec { border-top: 1px solid var(--line); }
+.pkt-sec-head { display: flex; align-items: center; gap: 10px; padding: 6px 14px; border-bottom: 1px solid var(--line); background: var(--panel2); position: sticky; top: 0; z-index: 1; }
+.pkt-title { font-size: 12px; font-weight: 700; color: var(--txt); letter-spacing: .5px; }
+.pkt-act { margin-left: auto; font-size: 11px; color: var(--mut); cursor: pointer; padding: 1px 8px; border: 1px solid var(--line2); border-radius: 4px; }
+.pkt-act:hover { color: var(--acc2); border-color: rgba(82, 196, 26, .4); background: var(--accbg); }
 .pl { color: var(--acc2); font-weight: 700; }
 .ph { color: #7aa2f7; }
 .pv { color: var(--txt2); }
