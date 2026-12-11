@@ -341,7 +341,15 @@ tr:hover .rowbtn { opacity: 1; }
 .d-info .di-row { padding: 7px 4px; border-bottom: 1px dashed var(--line); }
 /* 视图切换按钮：选中态与主按钮风格呼应 */
 .btn.on { background: var(--accbg); border-color: rgba(82, 196, 26, .4); color: var(--acc2); }
-.pkt-sec { border-top: 1px solid var(--line); }
+/* 报文分区：弹性高度布局 + 拖拽分隔条 */
+.pkt-split { display: flex; flex-direction: column; height: 100%; }
+.pkt-sec { display: flex; flex-direction: column; min-height: 0; overflow: auto; flex-basis: 50%; flex-grow: 0; flex-shrink: 1; border-top: 1px solid var(--line); }
+.pkt-split .pkt-sec:first-child { border-top: none; }
+.pkt-grip { flex: 0 0 7px; cursor: row-resize; display: flex; align-items: center; justify-content: center; background: var(--panel); border-top: 1px solid var(--line); }
+.pkt-grip:hover, .pkt-grip:active { background: var(--accbg); }
+.pkt-grip span { width: 34px; height: 3px; border-radius: 2px; background: var(--line2); pointer-events: none; }
+.pkt-grip:hover span, .pkt-grip:active span { background: var(--acc); }
+body.dragging-ew, body.dragging-ew * { cursor: row-resize !important; user-select: none !important; }
 .pkt-sec-head { display: flex; align-items: center; gap: 10px; padding: 6px 14px; border-bottom: 1px solid var(--line); background: var(--panel2); position: sticky; top: 0; z-index: 1; }
 .pkt-title { font-size: 12px; font-weight: 700; color: var(--txt); letter-spacing: .5px; }
 .pkt-act { margin-left: auto; font-size: 11px; color: var(--mut); cursor: pointer; padding: 1px 8px; border: 1px solid var(--line2); border-radius: 4px; }

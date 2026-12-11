@@ -133,20 +133,23 @@ export const FlowView = {
           <div class="di-row"><span>记录 ID</span><b class="mono">{{detail.id}}</b></div>
         </div>
         <template v-else>
-        <div class="pkt-sec">
-          <div class="pkt-sec-head">
-            <span class="pkt-title">请求报文</span>
-            <span class="pkt-act" @click="copyIt(detail.request, '请求报文已复制')">复制</span>
+        <div class="pkt-split" ref="pktSplitEl">
+          <div class="pkt-sec" :style="{flexBasis: pktRatio + '%'}">
+            <div class="pkt-sec-head">
+              <span class="pkt-title">请求报文</span>
+              <span class="pkt-act" @click="copyIt(detail.request, '请求报文已复制')">复制</span>
+            </div>
+            <pre v-html="fmtPacket(detail.request)"></pre>
           </div>
-          <pre v-html="fmtPacket(detail.request)"></pre>
-        </div>
-        <div class="pkt-sec">
-          <div class="pkt-sec-head">
-            <span class="pkt-title">响应报文</span>
-            <span v-if="detail.truncated" class="d-trunc">正文已截断，仅保留前 1 MiB</span>
-            <span class="pkt-act" @click="copyIt(detail.response, '响应报文已复制')">复制</span>
+          <div class="pkt-grip" @pointerdown="gripStart" title="拖动调整请求/响应报文高度"><span></span></div>
+          <div class="pkt-sec">
+            <div class="pkt-sec-head">
+              <span class="pkt-title">响应报文</span>
+              <span v-if="detail.truncated" class="d-trunc">正文已截断，仅保留前 1 MiB</span>
+              <span class="pkt-act" @click="copyIt(detail.response, '响应报文已复制')">复制</span>
+            </div>
+            <pre v-html="fmtPacket(detail.response)"></pre>
           </div>
-          <pre v-html="fmtPacket(detail.response)"></pre>
         </div>
         </template>
       </div>
@@ -211,6 +214,28 @@ export const FlowView = {
     let snap = null, reqId = 0, debounce = null;
 
     const detail = ref(null), detailLoading = ref(false);
+    // 报文分区拖拽：请求区占比（%），持久化到 localStorage
+    const pktSplitEl = ref(null);
+    const pktRatio = ref(Number(localStorage.getItem('tg-pkt-ratio')) || 50);
+    function gripStart(e) {
+      e.preventDefault();
+      const el = pktSplitEl.value;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const move = ev => {
+        const pct = ((ev.clientY - rect.top) / rect.height) * 100;
+        pktRatio.value = Math.min(85, Math.max(15, Math.round(pct)));
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        localStorage.setItem('tg-pkt-ratio', String(pktRatio.value));
+        document.body.classList.remove('dragging-ew');
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      document.body.classList.add('dragging-ew');
+    }
     const view = ref('pkt');
     const conn = ref({open: false, data: null, showPw: false, busy: false});
     const rp = ref({open: false, url: '', request: '', busy: false, error: '', result: null, sourceId: ''});
@@ -377,7 +402,7 @@ export const FlowView = {
     return {
       live,
       items, total, stats, page, pages, limit, q, fMethod, fStatus, fState, auto, loading, alertMsg, hasFilter,
-      detail, detailLoading, view, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
+      detail, detailLoading, view, pktSplitEl, pktRatio, gripStart, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
       credUser: computed(() => httpC.value.user), credPass: computed(() => httpC.value.pass),
       load, apply, go, backLatest, clearFilters, show, replayable, openReplay, sendReplay, openConn, copyIt,
       fmtPacket, mcls, scls, STATE_TXT, toCurl, fmtTime, fmtDate, hostOf, pathOf,
