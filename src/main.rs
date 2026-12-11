@@ -1,6 +1,7 @@
 mod api;
 mod envfile;
 mod history;
+mod migrate_captures;
 mod mitm;
 mod state;
 pub(crate) use state::*;
@@ -193,6 +194,7 @@ async fn main() -> Result<()> {
             .unwrap_or(0),
         hub: tokio::sync::broadcast::channel(256).0,
     });
+    migrate_captures::run(&app).await;
     for (id,) in app
         .db
         .read()

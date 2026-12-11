@@ -16,14 +16,13 @@ pub(super) async fn save_record(
     truncated: bool,
     wrapped: bool,
 ) {
-    let path = p.app.dir.join("captures").join(format!("{id}.json"));
+    // 报文正文直接入 bodies 表（原始字节，与 flows 同库）：单库存储、
+    // 事务一致，且切换 PostgreSQL 时正文随库走。旧 captures/*.json 由启动
+    // 导入器迁移后删除（见 main.rs import_captures）。
+    let request_bytes = request.as_bytes().to_vec();
+    let response_bytes = response.as_bytes().to_vec();
     let result: Result<()> = async {
-        tokio::fs::write(
-            path.with_extension("tmp"),
-            serde_json::to_vec(&json!({"request":request,"response":response}))?,
-        )
-        .await?;
-        tokio::fs::rename(path.with_extension("tmp"), &path).await?;
+        p.app.db.read().await.upsert_body(id, &request_bytes, &response_bytes, "").await?;
         // 检索元数据仅在完成态派生：中间态先落空串，完成时随 upsert 覆盖。
         // search_url/search_title 为 Rust 全 Unicode 小写副本，供 u"/t" 检索
         // 跨后端一致（SQLite 的 SQL lower() 仅 ASCII）。

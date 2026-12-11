@@ -91,11 +91,15 @@ pub(super) async fn flow(
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "流量不存在".into()))?;
     let mut v = flow_json(&r);
-    let bytes = tokio::fs::read(a.dir.join("captures").join(format!("{f}.json")))
-        .await
-        .map_err(anyhow::Error::from)?;
-    let body: Value = serde_json::from_slice(&bytes).map_err(anyhow::Error::from)?;
-    v["request"] = body["request"].clone();
-    v["response"] = body["response"].clone();
+    // 正文随行存于 bodies 表（原始字节），单查询返回。
+    let row = db
+        .read_body(&f)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "正文缺失".into()))?;
+    v["request"] = String::from_utf8_lossy(&row.request).into_owned().into();
+    v["response"] = String::from_utf8_lossy(&row.response).into_owned().into();
+    if !row.replay_of.is_empty() {
+        v["replay_of"] = row.replay_of.clone().into();
+    }
     Ok(Json(v))
 }

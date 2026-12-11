@@ -577,14 +577,16 @@ pub(super) async fn replay(
     );
     let (title, search_head, search_body) = proxy::derive_meta(&request, &response);
     let flow = uuid::Uuid::new_v4().to_string();
-    let path = a.dir.join("captures").join(format!("{flow}.json"));
-    tokio::fs::write(
-        path,
-        serde_json::to_vec(&json!({"request":request,"response":response,"replay_of":source}))
-            .map_err(anyhow::Error::from)?,
-    )
-    .await
-    .map_err(anyhow::Error::from)?;
+    // 重放正文入 bodies 表（保留 replay_of 溯源列）。
+    a.db.read()
+        .await
+        .upsert_body(
+            &flow,
+            request.as_bytes(),
+            response.as_bytes(),
+            source.as_str(),
+        )
+        .await?;
     a.db.read().await.execute(
         "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,title,search_head,search_body) VALUES(?,?,?,?,?,?,?,?,?,'completed',?,?,?)",
         &[Val::s(&flow), Val::s(&id), Val::i(now()), Val::s(verb.as_str()), Val::s(url.as_str()), Val::i(status as i64), Val::i(began.elapsed().as_millis() as i64), Val::s(&error), Val::i(truncated as i64), Val::s(title), Val::s(search_head), Val::s(search_body)],

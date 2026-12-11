@@ -205,7 +205,9 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',rc['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
         rid_flow=api(f'/projects/{reused["id"]}/flows')[0]['id']
         api(f'/projects/{reused["id"]}',method='DELETE')
-        assert not (pathlib.Path(directory)/'captures'/f'{rid_flow}.json').exists()
+        try:
+            api(f'/projects/{reused["id"]}/flows/{rid_flow}'); raise AssertionError('已删项目流量仍可读')
+        except urllib.error.HTTPError as e: assert e.code==404
         try:
             api(f'/projects/{reused["id"]}/credentials',{}); raise AssertionError('deleted project resolvable')
         except urllib.error.HTTPError as e: assert e.code==404
@@ -235,6 +237,9 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         detail=api(f'/projects/{pid}/flows/{record["id"]}')
         assert 'titangate-fixture-response' in detail['response']
         assert 'Proxy-Authorization' not in detail['request']
+        # 正文入库：captured 流量详情可读且不产生 captures 文件
+        cap_dir=pathlib.Path(directory)/'captures'
+        assert not cap_dir.exists() or not any(cap_dir.iterdir()), '正文不应再落盘为文件'
         # WebSocket 实时推送：订阅后经代理发一条请求，应收到对应流量事件。
         ws_cookie='; '.join(f'{c.name}={c.value}' for c in cookies)
         event=ws_collect(21488,ws_cookie,pid,lambda: curl(cred['http']),lambda e: e.get('url')==target)

@@ -39,6 +39,7 @@ pub(super) enum Val {
     S(String),
     I(i64),
     OptS(Option<String>),
+    B(Vec<u8>),
 }
 
 impl Val {
@@ -56,6 +57,7 @@ impl Val {
             Val::S(v) => q.bind(v),
             Val::I(v) => q.bind(*v),
             Val::OptS(v) => q.bind(v),
+            Val::B(v) => q.bind(v),
         }
     }
     fn bind_pg<'q>(
@@ -66,6 +68,7 @@ impl Val {
             Val::S(v) => q.bind(v),
             Val::I(v) => q.bind(*v),
             Val::OptS(v) => q.bind(v),
+            Val::B(v) => q.bind(v),
         }
     }
 }
@@ -234,6 +237,61 @@ dual_row!(ReplayRow {
     state: String,
     truncated: i64
 });
+
+/// 正文行：request/response 原始字节（SQLite BLOB / PG BYTEA 均映射 Vec<u8>）。
+pub(crate) struct BodyRow {
+    pub(crate) request: Vec<u8>,
+    pub(crate) response: Vec<u8>,
+    pub(crate) replay_of: String,
+}
+impl<'r> FromRow<'r, SqliteRow> for BodyRow {
+    fn from_row(r: &'r SqliteRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            request: r.try_get::<Vec<u8>, _>("request")?,
+            response: r.try_get::<Vec<u8>, _>("response")?,
+            replay_of: r.try_get("replay_of")?,
+        })
+    }
+}
+impl<'r> FromRow<'r, PgRow> for BodyRow {
+    fn from_row(r: &'r PgRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            request: r.try_get::<Vec<u8>, _>("request")?,
+            response: r.try_get::<Vec<u8>, _>("response")?,
+            replay_of: r.try_get("replay_of")?,
+        })
+    }
+}
+impl Db {
+    // 正文按行 upsert：flows 与 bodies 各自一条语句，同一连接先后写入。
+    pub(crate) async fn upsert_body(
+        &self,
+        flow_id: &str,
+        request: &[u8],
+        response: &[u8],
+        replay_of: &str,
+    ) -> Result<()> {
+        self.execute(
+            "INSERT INTO bodies(flow_id,request,response,replay_of) VALUES(?,?,?,?) ON CONFLICT(flow_id) DO UPDATE SET request=excluded.request,response=excluded.response,replay_of=excluded.replay_of",
+            &[Val::s(flow_id), Val::B(request.to_vec()), Val::B(response.to_vec()), Val::s(replay_of)],
+        )
+        .await
+    }
+    pub(crate) async fn read_body(&self, flow_id: &str) -> Result<Option<BodyRow>> {
+        self.fetch_optional(
+            "SELECT request,response,replay_of FROM bodies WHERE flow_id=?",
+            &[Val::s(flow_id)],
+        )
+        .await
+    }
+    pub(crate) async fn delete_bodies(&self, project: &str) -> Result<()> {
+        self.execute(
+            "DELETE FROM bodies WHERE flow_id IN (SELECT id FROM flows WHERE project=?)",
+            &[Val::s(project)],
+        )
+        .await
+    }
+}
 
 pub(super) fn flow_json(r: &FlowRow) -> Value {
     json!({"state":r.state,"id":r.id,"created_at":r.created_at,"method":r.method,"url":r.url,"title":r.title,"status":r.status,"duration_ms":r.duration_ms,"error":r.error,"truncated":r.truncated!=0})
@@ -418,11 +476,22 @@ const V4_COLUMNS: &[(&str, &str, &str, &str)] = &[(
     "connect_host TEXT",
     "connect_host TEXT",
 )];
+/// 版本 5：报文正文入库（Yakit 式单库存储）。
+/// flows 只留检索元数据；正文（原始字节 BLOB）随行入 bodies，按 flow_id 一对一。
+const BODIES_SQLITE: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS bodies(flow_id TEXT PRIMARY KEY,request BLOB NOT NULL,response BLOB NOT NULL,replay_of TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS bodies_replay ON bodies(replay_of)",
+];
+const BODIES_PG: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS bodies(flow_id TEXT PRIMARY KEY,request BYTEA NOT NULL,response BYTEA NOT NULL,replay_of TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS bodies_replay ON bodies(replay_of)",
+];
 const MIGRATIONS: &[(i64, &[&str], &[&str], &[(&str, &str, &str, &str)])] = &[
     (1, SQLITE_BASELINE, PG_BASELINE, &[]),
     (2, &[], &[], V2_COLUMNS),
     (3, &[], &[], V3_COLUMNS),
     (4, &[], &[], V4_COLUMNS),
+    (5, BODIES_SQLITE, BODIES_PG, &[]),
 ];
 
 /// v0.1 时代靠启动时 PRAGMA 补列的基线列：(表, 列, SQLite 定义, PG 定义)。

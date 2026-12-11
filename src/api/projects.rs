@@ -443,13 +443,7 @@ pub(super) async fn delete_project(
         drain_tasks(&mut tasks).await;
     }
     let db = a.db.read().await;
-    let ids: Vec<(String,)> = db
-        .fetch_all("SELECT id FROM flows WHERE project=?", &[Val::s(&id)])
-        .await?;
-    // 抓包文件删除走 tokio::fs：大量流量时不阻塞 Tokio 调度线程。
-    for (fid,) in &ids {
-        let _ = tokio::fs::remove_file(a.dir.join("captures").join(format!("{fid}.json"))).await;
-    }
+    db.delete_bodies(&id).await?;
     db.execute("DELETE FROM flows WHERE project=?", &[Val::s(&id)])
         .await?;
     db.execute("DELETE FROM projects WHERE id=?", &[Val::s(&id)])
