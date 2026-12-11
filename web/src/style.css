@@ -337,8 +337,10 @@ tr:hover .rowbtn { opacity: 1; }
 /* 详情体：概览置顶 + 上下两个报文分区（Yakit 式上下排列） */
 .d-body { flex: 1; overflow: auto; min-height: 0; }
 .d-body pre { margin: 0; padding: 10px 14px; font: 12px/1.7 var(--mono); white-space: pre-wrap; word-break: break-all; }
-.d-info { padding: 6px 14px; background: var(--panel2); border-bottom: 1px solid var(--line); }
-.d-info .di-row { padding: 4px 0; border-bottom: none; }
+.d-info { padding: 12px 16px; }
+.d-info .di-row { padding: 7px 4px; border-bottom: 1px dashed var(--line); }
+/* 视图切换按钮：选中态与主按钮风格呼应 */
+.btn.on { background: var(--accbg); border-color: rgba(82, 196, 26, .4); color: var(--acc2); }
 .pkt-sec { border-top: 1px solid var(--line); }
 .pkt-sec-head { display: flex; align-items: center; gap: 10px; padding: 6px 14px; border-bottom: 1px solid var(--line); background: var(--panel2); position: sticky; top: 0; z-index: 1; }
 .pkt-title { font-size: 12px; font-weight: 700; color: var(--txt); letter-spacing: .5px; }
