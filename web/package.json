@@ -14,5 +14,6 @@
   },
   "devDependencies": {
     "vite": "^6.0.0"
-  }
+  },
+  "license": "Apache-2.0"
 }

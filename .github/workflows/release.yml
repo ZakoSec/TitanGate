@@ -80,10 +80,20 @@ jobs:
     needs: [linux, macos]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: 收集许可证与声明
+        run: |
+          for file in LICENSE NOTICE; do
+            if [ -f "$file" ]; then
+              cp "$file" dist/
+            fi
+          done
       - name: 校验和
         run: |
           cd dist
