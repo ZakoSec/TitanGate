@@ -25,9 +25,10 @@ const server = createServer(async (req,res) => {
     if (url.pathname === '/api/projects') {send([project]);return;}
     if (url.pathname.endsWith('/settings')) {edited=body;Object.assign(project,{name:body.name||project.name,bind_addr:body.bind,connect_host:body.connect_host});send({ok:true});return;}
     if (url.pathname.endsWith('/history')) {historyCalls++;await sleep(historyDelay);send({items:rows,total:rows.length,stats:{total:rows.length,active:0,errors:0},snapshot:3});return;}
-    const match=url.pathname.match(/\/flows\/([abc])$/);
+    const match=url.pathname.match(/\/flows\/([abc]|tunnel)$/);
     if (match) {
       const id=match[1];await sleep(id==='b'?15:250);
+      if (id==='tunnel') {send({...rows.find(r=>r.id===id),request:'',response:'TCP 转发，仅连接记录'});return;}
       send({...rows.find(r=>r.id===id),request:`POST /${id} HTTP/1.1\nContent-Length: 999\n\n${id}`,response:`HTTP/1.1 200 OK\n\n${id}`,
         request_utf8:true,response_utf8:true,truncated:id==='b',request_truncated:id==='b',response_truncated:false});return;
     }
@@ -124,9 +125,23 @@ try {
   await wait("document.querySelector('.ph-title h2')?.textContent==='renamed'");
   await evaluate("document.querySelectorAll('.tbl tbody tr')[1].click()");
   await wait("document.querySelector('.detail pre')?.textContent.includes('/b')");
+  // Opaque connections show their full authority and connection outcome, without fake HTTP packets.
+  rows.push({id:'tunnel',method:'SOCKS5',url:'cip.cc:80',state:'completed',status:200,created_at:1,duration_ms:5});
+  await evaluate("[...document.querySelectorAll('.tb-right button')].find(b=>b.textContent.includes('刷新')&&!b.textContent.includes('暂停')).click()");
+  await wait("document.querySelectorAll('.tbl tbody tr').length===4");
+  assert.equal(await evaluate("document.querySelectorAll('.tbl tbody tr')[3].querySelector('.c-url').textContent"),'cip.cc:80');
+  assert.equal(await evaluate("document.querySelectorAll('.tbl tbody tr')[3].querySelector('.c-st').textContent"),'连接成功');
+  await evaluate("document.querySelectorAll('.tbl tbody tr')[3].click()");
+  await wait("document.querySelector('.d-info')?.textContent.includes('TCP 转发，仅连接记录')");
+  assert.equal(await evaluate("document.querySelectorAll('.pkt-sec').length"),0);
+  assert.equal(await evaluate("document.querySelector('.detail').textContent.includes('HTTP/1.1')"),false);
+  const tunnelScreenshot=await cdp('Page.captureScreenshot',{format:'png'});
+  await writeFile('/tmp/titangate-socks-tunnel.png',Buffer.from(tunnelScreenshot.data,'base64'));
+  await evaluate("document.querySelectorAll('.tbl tbody tr')[1].click()");
+  await wait("document.querySelector('.detail pre')?.textContent.includes('/b')");
   const screenshot=await cdp('Page.captureScreenshot',{format:'png'});
   await writeFile('/tmp/titangate-frontend.png',Buffer.from(screenshot.data,'base64'));
-  console.log('PASS: browser request races, close cancellation, directional truncation, cURL gating, pause/resume, project config and session expiry/recovery');
+  console.log('PASS: browser request races, close cancellation, directional truncation, cURL gating, pause/resume, project config, session expiry/recovery and SOCKS tunnel details');
 } finally {
   ws?.close();
   chrome.kill('SIGTERM');

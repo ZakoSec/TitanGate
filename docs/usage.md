@@ -111,6 +111,8 @@ DATABASE_URL=
 
 ### 协议、正文与重放
 
+- HTTP 与 SOCKS5 接入均支持 HTTP/1.1 报文采集；SOCKS5 明文 HTTP 自动解析，TLS 在项目开启解密后使用实例 CA 解密，客户端需信任该 CA。
+- 其他 TCP 协议和关闭解密的 TLS 仍透传，仅显示连接信息；识别有时间及长度上限，未识别的连接继续透传。
 - HTTP 转发与 HTTPS MITM 以 HTTP/1.1 为基线；HTTP/2 专用目标、HTTP/3、SOCKS5 UDP 和 WebSocket 消息解析尚未支持。
 - 网关对上游执行正常 TLS 证书校验；自签上游可能产生 502。客户端证书固定等场景可能无法解密。
 - 解密模式将 CONNECT 内层按 TLS 处理；需要在 CONNECT 内运行明文 HTTP 时，应关闭解密。

@@ -24,7 +24,7 @@ export function fmtPacket(t) {
   const headHtml = head.split(/\r?\n/).map((ln, idx) => {
     if (idx === 0) {
       // 旧数据请求行可能缺协议版本，显示侧补全（响应行以 HTTP 开头，不在此列）
-      if (/^(?!HTTP )[A-Z]+ \S+$/.test(ln)) ln += ' HTTP/1.1';
+      if (/^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE|PROPFIND|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK) \S+$/.test(ln)) ln += ' HTTP/1.1';
       return '<span class="pl">' + esc(ln) + '</span>';
     }
     const m = ln.match(/^([^\s:]+)(: ?)(.*)$/);
@@ -103,9 +103,11 @@ export function fmtDate(ts) {
   return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + fmtTime(ts);
 }
 export function hostOf(u) {
+  if (!/^https?:\/\//i.test(u || '')) return u || '';
   try { return new URL(u).host; } catch { return u; }
 }
 export function pathOf(u) {
+  if (!/^https?:\/\//i.test(u || '')) return '';
   try { return new URL(u).pathname + (new URL(u).search || ''); } catch { return ''; }
 }
 export function parseCred(u) {
@@ -113,4 +115,13 @@ export function parseCred(u) {
     const x = new URL(u);
     return {base: x.protocol + '//' + x.host, user: decodeURIComponent(x.username), pass: decodeURIComponent(x.password)};
   } catch { return {base: u || '', user: '', pass: ''}; }
+}
+
+export function isTunnel(flow) {
+  return ['SOCKS5', 'CONNECT'].includes(flow?.method);
+}
+export function statusText(flow) {
+  if (!isTunnel(flow)) return flow.status || '—';
+  if (flow.error || flow.status >= 400) return '连接异常';
+  return flow.status === 200 ? '连接成功' : '—';
 }

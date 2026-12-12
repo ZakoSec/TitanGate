@@ -1,6 +1,7 @@
 // 代理入口：监听管理与单端口多协议分流（HTTP(S) 代理 + SOCKS5 首字节嗅探）。
 pub(crate) mod capture;
 pub(crate) mod http;
+mod inner;
 pub(crate) mod mitm;
 pub(crate) mod socks;
 use crate::*;

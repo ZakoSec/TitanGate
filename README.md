@@ -15,7 +15,7 @@ Rust + Vue 3 构建的安全测试流量代理网关。按项目管理代理入�
 ## 功能
 
 - **项目隔离**：独立端口与账号密码，支持编辑、启停和重启恢复。
-- **多协议接入**：同一端口支持 HTTP、HTTPS CONNECT 与 SOCKS5 TCP。
+- **多协议接入**：同一端口支持 HTTP、HTTPS CONNECT 与 SOCKS5 TCP；SOCKS5 内层 HTTP 也可查看报文。
 - **HTTPS 解密**：独立 CA、动态证书签发、HTTP/1.1 请求响应采集。
 - **流量复核**：实时列表、多维搜索、报文查看、文本请求重放与 cURL 导出。
 - **工具接入**：复制代理配置、环境变量说明及 Agent 接入提示词。
@@ -80,7 +80,7 @@ cargo build --release --locked
 ## 使用须知
 
 - 每方向正文最多保存 **1 MiB**，超限仍继续转发；每项目流量保留目标为 **2 万条**。
-- SOCKS5 与未解密 CONNECT 仅记录连接信息；HTTP/2 解密、HTTP/3、SOCKS5 UDP 暂未支持。
+- SOCKS5 自动解析明文 HTTP，开启解密并信任 CA 后可查看 HTTPS 报文；其他 TCP 协议与未解密 TLS/CONNECT 仅记录连接信息。HTTP/2 解密、HTTP/3、SOCKS5 UDP 暂未支持。
 - 当前为单实例设计；备份时需配套保留数据库、`.env`、主密钥与 CA。
 - **v0.1.2 起不再导入旧 `captures/` 文件**。尚未迁移的实例须先用 [v0.1.1](https://github.com/ZakoSec/TitanGate/releases/tag/v0.1.1) 完成导入再升级。
 

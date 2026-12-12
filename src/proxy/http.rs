@@ -37,7 +37,8 @@ pub(super) async fn proxy_http(State(p): State<Proxy>, req: axum::extract::Reque
     if method == "CONNECT" {
         return connect(p, req, record_id, target, began).await;
     }
-    forward_http(p, req, record_id, target, began, head_text).await
+    let client = p.app.client.clone();
+    forward_http(p, req, record_id, target, began, head_text, client).await
 }
 // 展示用请求头原文：优先连接层捕获的原始字节（保持大小写），
 // 校验请求行匹配当前请求防止错配；缺失时退回解析后的规范化拼接。
@@ -136,6 +137,7 @@ pub(super) async fn forward_http(
     target: String,
     began: Instant,
     head_text: String,
+    client: reqwest::Client,
 ) -> Response {
     let method = req.method().to_string();
     let parsed = match url::Url::parse(&target) {
@@ -143,7 +145,7 @@ pub(super) async fn forward_http(
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     let headers = req.headers().clone();
-    let mut builder = p.app.client.request(req.method().clone(), parsed);
+    let mut builder = client.request(req.method().clone(), parsed);
     for (k, v) in &headers {
         if !hop(k.as_str()) {
             builder = builder.header(k, v);

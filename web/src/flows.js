@@ -1,7 +1,7 @@
 import {ref, computed, watch, onMounted, onUnmounted} from 'vue';
 import {api} from './api.js';
 import {latestRequest} from './latest-request.js';
-import {fmtPacket, mcls, scls, STATE_TXT, copyText, toCurl, curlUnavailable, fmtTime, fmtDate, hostOf, pathOf, parseCred} from './util.js';
+import {fmtPacket, mcls, scls, STATE_TXT, copyText, toCurl, curlUnavailable, fmtTime, fmtDate, hostOf, pathOf, parseCred, isTunnel, statusText} from './util.js';
 
 export const FlowView = {
   props: {project: Object, notify: Function, mitmBusy: Boolean, runBusy: Boolean},
@@ -87,7 +87,7 @@ export const FlowView = {
               <td class="c-meth"><span class="mtag" :class="mcls(f.method)">{{f.method}}</span></td>
               <td class="c-url mono" :title="f.url"><span class="u-host">{{hostOf(f.url)}}</span><span class="u-path">{{pathOf(f.url)}}</span></td>
               <td class="c-title" :title="f.title || ''">{{f.title}}</td>
-              <td class="c-st"><span class="mono bold" :class="scls(f.status)">{{f.status || '—'}}</span></td>
+              <td class="c-st"><span class="mono bold" :class="scls(f.status)">{{statusText(f)}}</span></td>
               <td class="c-dur mono" :class="{slow: f.duration_ms > 3000}">{{f.duration_ms}} ms</td>
               <td class="c-state"><span class="sdot" :class="'sd-' + f.state"></span>{{STATE_TXT[f.state] || f.state}}</td>
               <td class="c-act"><button class="rowbtn" :disabled="!replayable(f)" title="发送到重放器" @click.stop="openReplay(f)">↻</button></td>
@@ -113,10 +113,10 @@ export const FlowView = {
       <div class="d-head">
         <span class="mtag" :class="mcls(detail.method)">{{detail.method}}</span>
         <span class="d-url mono" :title="detail.url">{{detail.url}}</span>
-        <span class="mono bold" :class="scls(detail.status)">{{detail.status || '—'}}</span>
+        <span class="mono bold" :class="scls(detail.status)">{{statusText(detail)}}</span>
         <span class="d-dur mono">{{detail.duration_ms}} ms</span>
         <div class="d-actions">
-          <button class="btn sm" :class="{on: view === 'pkt'}" @click="view = 'pkt'">流量报文</button>
+          <button class="btn sm" :class="{on: view === 'pkt'}" @click="view = 'pkt'">{{isTunnel(detail) ? '连接详情' : '流量报文'}}</button>
           <button class="btn sm" :class="{on: view === 'info'}" @click="view = 'info'">概览</button>
           <button class="btn sm acc-o" :disabled="!replayable(detail) || detailLoading" @click="openReplay(detail)">↻ 重放</button>
           <button class="btn sm ghost" :disabled="detailLoading || !!curlUnavailable(detail)" :title="curlUnavailable(detail) || '复制可执行的 cURL 命令'" @click="copyCurl">cURL</button>
@@ -127,11 +127,12 @@ export const FlowView = {
       <div v-if="detailLoading" class="note" role="status">正在加载报文…</div>
       <div v-if="detail.truncated && !detail.request_truncated && !detail.response_truncated" class="note">旧版记录存在截断，无法确定截断方向。</div>
       <div class="d-body">
-        <div v-if="view === 'info'" class="d-info">
+        <div v-if="view === 'info' || isTunnel(detail)" class="d-info">
+          <div v-if="isTunnel(detail)" class="note">{{detail.response || '该连接仅记录连接信息，未采集 HTTP 报文'}}</div>
           <div class="di-row"><span>时间</span><b>{{fmtDate(detail.created_at)}}</b></div>
           <div class="di-row"><span>方法</span><b>{{detail.method}}</b></div>
           <div class="di-row"><span>URL</span><b class="mono">{{detail.url}}</b></div>
-          <div class="di-row"><span>状态码</span><b>{{detail.status || '—'}}</b></div>
+          <div class="di-row"><span>{{isTunnel(detail) ? '连接结果' : '状态码'}}</span><b>{{statusText(detail)}}</b></div>
           <div class="di-row"><span>耗时</span><b>{{detail.duration_ms}} ms</b></div>
           <div class="di-row"><span>情况</span><b>{{STATE_TXT[detail.state] || detail.state}}</b></div>
           <div class="di-row"><span>错误</span><b>{{detail.error || '无'}}</b></div>
@@ -454,7 +455,7 @@ export const FlowView = {
       detail, detailLoading, requestHtml, responseHtml, view, pktSplitEl, pktRatio, gripStart, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
       credUser: computed(() => httpC.value.user), credPass: computed(() => httpC.value.pass),
       load, apply, go, backLatest, toggleAuto, clearFilters, show, closeDetail, copyCurl, curlUnavailable, replayable, openReplay, sendReplay, openConn, copyIt,
-      fmtPacket, mcls, scls, STATE_TXT, toCurl, fmtTime, fmtDate, hostOf, pathOf,
+      fmtPacket, mcls, scls, STATE_TXT, toCurl, fmtTime, fmtDate, hostOf, pathOf, isTunnel, statusText,
     };
   },
 };

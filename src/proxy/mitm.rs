@@ -171,6 +171,7 @@ pub(super) async fn mitm_http(State(p): State<Proxy>, req: axum::extract::Reques
         false,
     )
     .await;
-    forward_http(p, req, record_id, target, began, head_text).await
+    let client = p.app.client.clone();
+    forward_http(p, req, record_id, target, began, head_text, client).await
 }
 // 公共转发内核：明文 HTTP 代理与 MITM 内层共用，负责上游转发、流式回传与捕获。

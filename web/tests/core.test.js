@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {projectForm, projectPayload} from '../src/project-config.js';
 import {latestRequest} from '../src/latest-request.js';
-import {toCurl, curlUnavailable} from '../src/util.js';
+import {toCurl, curlUnavailable, hostOf, pathOf, fmtPacket, statusText} from '../src/util.js';
 import {api} from '../src/api.js';
 
 test('editing retains raw overrides and preserves inheritance', () => {
@@ -67,4 +67,17 @@ test('401 notifies the app while incorrect login stays in the form', async () =>
     globalThis.fetch = previousFetch;
     globalThis.window = previousWindow;
   }
+});
+
+test('tunnel addresses and descriptions are not parsed as HTTP packets', () => {
+  for (const target of ['cip.cc:80', '127.0.0.1:8080', '[::1]:443']) {
+    assert.equal(hostOf(target), target);
+    assert.equal(pathOf(target), '');
+  }
+  assert.equal(hostOf('https://example.test/api?q=1'), 'example.test');
+  assert.equal(pathOf('https://example.test/api?q=1'), '/api?q=1');
+  assert.doesNotMatch(fmtPacket('TCP 转发，仅连接记录'), /HTTP\/1.1/);
+  assert.equal(statusText({method:'SOCKS5',status:200}), '连接成功');
+  assert.equal(statusText({method:'SOCKS5',status:502}), '连接异常');
+  assert.equal(statusText({method:'GET',status:200}), 200);
 });

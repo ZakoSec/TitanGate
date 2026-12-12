@@ -1,5 +1,5 @@
 """End-to-end smoke test; runs only local fixture servers and disposable data."""
-import base64, http.cookiejar, http.server, json, os, pathlib, shutil, socket, sqlite3, ssl, struct, subprocess, tempfile, threading, time, urllib.request, urllib.error
+import base64, http.cookiejar, http.server, json, os, pathlib, shutil, socket, socketserver, sqlite3, ssl, struct, subprocess, tempfile, threading, time, urllib.request, urllib.error
 
 # 自签测试证书（含 127.0.0.1 SAN，有效期至 2046），仅用于本地 HTTPS 夹具，验证 MITM 链路。
 CERT = '-----BEGIN CERTIFICATE-----\nMIIBmTCCAT+gAwIBAgIULN+3WaZurgb2vHxvdV/sYSXEq34wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEyNDE2MzYxM1oXDTQ2MTExOTE2\nMzYxM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAEFNSoHzOn21QVzn76V09vyCpiHlASV9ytYr0RpONuvRbTFJsO/ZoZ0B8o\nnPrdHdiaJ5e6vJFuS+o3YuNeD3nwo6NvMG0wHQYDVR0OBBYEFKzJvDfhBvg8s21E\nVlcx+FpjXFh2MB8GA1UdIwQYMBaAFKzJvDfhBvg8s21EVlcx+FpjXFh2MA8GA1Ud\nEwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49\nBAMCA0gAMEUCIQD+pGNIioRbiAeudNVnmt/U6F9wR2s27Z2Ud5bP4gfbagIgRfzJ\nTFZD6BtwV1L4XEcVryym1TVbPQW7wAZu8wkrdlc=\n-----END CERTIFICATE-----'
@@ -318,11 +318,92 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         denied=curl(f'http://127.0.0.1:{project["http_port"]}','-o','/dev/null','-w','%{http_code}')
         assert denied==b'407'
         assert curl(cred['socks'])==b'titangate-fixture-response'
+        def recv_exact(stream, length):
+            data=b''
+            while len(data)<length:
+                chunk=stream.recv(length-len(data))
+                assert chunk, 'unexpected EOF'
+                data+=chunk
+            return data
+        def socks_open(host, port, *, wrong_password=False):
+            proxy=urllib.parse.urlsplit(cred['socks'])
+            stream=socket.create_connection(('127.0.0.1',proxy.port),timeout=5)
+            stream.sendall(b'\x05\x01\x02')
+            assert recv_exact(stream,2)==b'\x05\x02'
+            username=urllib.parse.unquote(proxy.username).encode()
+            password=b'wrong' if wrong_password else urllib.parse.unquote(proxy.password).encode()
+            stream.sendall(bytes([1,len(username)])+username+bytes([len(password)])+password)
+            if wrong_password:
+                assert recv_exact(stream,2)==b'\x01\x01'
+                stream.close(); return None
+            assert recv_exact(stream,2)==b'\x01\x00'
+            try:
+                addr=socket.inet_pton(socket.AF_INET,host)
+                address=b'\x01'+addr
+            except OSError:
+                address=b'\x03'+bytes([len(host)])+host.encode()
+            stream.sendall(b'\x05\x01\x00'+address+struct.pack('!H',port))
+            assert recv_exact(stream,10)[1]==0
+            return stream
+        def read_all(stream):
+            result=b''
+            while True:
+                chunk=stream.recv(65536)
+                if not chunk: break
+                result+=chunk
+            stream.close()
+            return result
+        assert socks_open('127.0.0.1',server.server_port,wrong_password=True) is None
+        # Fragmented request line, domain SOCKS target, binary POST, and a Host
+        # pointing elsewhere: upstream routing must remain pinned to the SOCKS target.
+        s=socks_open('localhost',server.server_port)
+        payload=bytes(range(256))*4
+        s.sendall(b'PO');time.sleep(.05)
+        s.sendall((f'ST /echo-socks?q=1 HTTP/1.1\r\nHost: unused.invalid:9\r\n'
+            f'X-MiXeD: retained\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n').encode()+payload)
+        response=read_all(s)
+        assert response.startswith(b'HTTP/1.1 200'),response[:80]
+        def socks_post():
+            return [f for f in api(f'/projects/{pid}/flows') if f['url'].endswith('/echo-socks?q=1') and f['state']=='completed']
+        posted=wait_flows(socks_post)[0]
+        pd=api(f'/projects/{pid}/flows/{posted["id"]}')
+        assert pd['method']=='POST' and pd['url'].startswith('http://localhost:'),pd['url']
+        assert 'X-MiXeD: retained' in pd['request']
+        assert base64.b64decode(pd['request_base64']).split(b'\n\n',1)[1]==payload
+        assert base64.b64decode(pd['response_base64']).split(b'\n\n',1)[1]==payload
+        assert not any(f['method']=='SOCKS5' and f['url']==f'localhost:{server.server_port}' for f in api(f'/projects/{pid}/flows'))
+        # More than one HTTP transaction can share a SOCKS connection.
+        s=socks_open('127.0.0.1',server.server_port)
+        s.sendall((f'GET /socks-one HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\n\r\n'
+            f'GET /socks-two HTTP/1.1\r\nHost: 127.0.0.1:{server.server_port}\r\nConnection: close\r\n\r\n').encode())
+        assert read_all(s).count(b'titangate-fixture-response')==2
+        for path in ['/socks-one','/socks-two']:
+            assert wait_flows(lambda:[f for f in api(f'/projects/{pid}/flows') if f['url'].endswith(path) and f['state']=='completed'])
+        # Non-HTTP traffic remains lossless, including server-first protocols.
+        class Echo(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.sendall(b'SSH-2.0-fixture\r\n')
+                while True:
+                    data=self.request.recv(4096)
+                    if not data: break
+                    self.request.sendall(data)
+        echo=socketserver.ThreadingTCPServer(('127.0.0.1',0),Echo)
+        threading.Thread(target=echo.serve_forever,daemon=True).start()
+        try:
+            s=socks_open('127.0.0.1',echo.server_address[1])
+            assert recv_exact(s,len(b'SSH-2.0-fixture\r\n'))==b'SSH-2.0-fixture\r\n'
+            raw=b'\x00\xffraw-payload';s.sendall(raw)
+            assert recv_exact(s,len(raw))==raw
+            s.shutdown(socket.SHUT_WR);read_all(s)
+            tunnels=wait_flows(lambda:[f for f in api(f'/projects/{pid}/flows') if f['method']=='SOCKS5' and f['state']=='completed'])
+            assert tunnels
+        finally:
+            echo.shutdown();echo.server_close()
         # CONNECT tunnel test with an HTTP fixture behind it.
         assert curl(cred['http'],'--proxytunnel')==b'titangate-fixture-response'
         for _ in range(30):
             records=api(f'/projects/{pid}/flows')
-            if len(records)>=3:break
+            if {r['method'] for r in records}>={'GET','CONNECT','SOCKS5'}:break
             time.sleep(.1)
         assert {r['method'] for r in records}>={'GET','CONNECT','SOCKS5'},records
         record=next(r for r in records if r['method']=='GET')
@@ -379,9 +460,43 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         inner=api(f'/projects/{pid}/flows/{mitm[0]["id"]}')
         assert inner['request'].startswith('GET /mitm HTTP/1.1'), inner['request'][:40]  # 解密后的明文请求已捕获（原始 origin-form，与抓包工具一致）
         assert not [x for x in api(f'/projects/{pid}/flows') if x['method']=='CONNECT' and str(tls.server_address[1]) in x['url']], 'MITM 的 CONNECT 包装行不应出现在列表'
+        # SOCKS HTTPS: accept the gateway CA but keep upstream verification enabled.
+        socks_https=f'https://127.0.0.1:{tls.server_address[1]}/socks-mitm'
+        r=subprocess.run(['curl','--silent','--show-error','--max-time','5','--noproxy','','--proxy',cred['socks'],
+            '--cacert',str(pathlib.Path(directory)/'ca.pem'),'--write-out','%{http_code}',socks_https],capture_output=True)
+        assert r.returncode==0 and b'502' in r.stdout,r.stderr
+        sr=wait_flows(lambda:[f for f in api(f'/projects/{pid}/flows') if f['url']==socks_https and f['state']=='completed'])[0]
+        assert sr['method']=='GET' and sr['status']==502 and 'certificate' in sr['error'],sr
+        sd=api(f'/projects/{pid}/flows/{sr["id"]}')
+        assert sd['request'].startswith('GET /socks-mitm HTTP/1.1')
+        # SOCKS IP + SNI: the SNI name is deliberately unresolvable; the request must
+        # still reach the selected local peer and fail on its certificate, not DNS.
+        gateway_ctx=ssl.create_default_context(cafile=str(pathlib.Path(directory)/'ca.pem'))
+        s=gateway_ctx.wrap_socket(socks_open('127.0.0.1',tls.server_address[1]),server_hostname='socks-sni.invalid')
+        s.sendall(b'GET /socks-sni HTTP/1.1\r\nHost: socks-sni.invalid\r\nConnection: close\r\n\r\n')
+        assert b'502' in read_all(s)
+        sn=wait_flows(lambda:[f for f in api(f'/projects/{pid}/flows') if '/socks-sni' in f['url'] and f['state']=='completed'])[0]
+        assert sn['url']==f'https://socks-sni.invalid:{tls.server_address[1]}/socks-sni' and 'certificate' in sn['error'],sn
+        # Clients without trust in the gateway CA get a visible TLS failure.
+        rejected=False
+        try:
+            s=ssl.create_default_context().wrap_socket(socks_open('127.0.0.1',tls.server_address[1]),server_hostname='localhost')
+            s.close()
+        except ssl.SSLError:
+            rejected=True
+        assert rejected
+        assert wait_flows(lambda:[f for f in api(f'/projects/{pid}/flows') if f['method']=='SOCKS5' and 'TLS 握手失败' in f['error']])
         api(f'/projects/{pid}/settings',{'mitm':False})
         # 单端口：SOCKS5 与 HTTP 共用同一端口（首字节嗅探分流）。
         assert curl(cred['socks'])==b'titangate-fixture-response'
+        # With decryption off, HTTPS remains end-to-end TLS and the original
+        # upstream certificate is presented; no decrypted HTTP row is created.
+        tunnel_url=f'https://127.0.0.1:{tls.server_address[1]}/socks-tls-tunnel'
+        r=subprocess.run(['curl','--silent','--show-error','--max-time','5','--noproxy','','--proxy',cred['socks'],
+            '--cacert',str(pathlib.Path(directory)/'fixture-cert.pem'),tunnel_url],capture_output=True)
+        assert r.returncode==0 and r.stdout==b'titangate-fixture-response',r.stderr
+        assert wait_flows(lambda:[f for f in api(f'/projects/{pid}/flows') if f['method']=='SOCKS5' and f['url']==f'127.0.0.1:{tls.server_address[1]}' and f['state']=='completed' and not f['error']])
+        assert not any(f['url']==tunnel_url for f in api(f'/projects/{pid}/flows'))
         tls.shutdown()
         # 存储切换：停止代理 → 新 SQLite 文件（空库重建管理员）→ 旧会话失效 → 切回并恢复
         if not os.environ.get('TITANGATE_TEST_DATABASE'):

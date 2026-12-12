@@ -49,7 +49,7 @@
 ### P0 D 协议与生命周期
 
 - [x] HTTPS CONNECT 隧道及连接级记录，明确显示正文未解密。
-- [x] SOCKS5 用户名密码认证和 TCP CONNECT，测试 IP 与域名目标。
+- [x] SOCKS5 用户名密码认证和 TCP CONNECT，支持 IP 与域名目标；识别并采集内层 HTTP/1.1，按项目开关解密 HTTPS（支持客户端 SNI），其他协议继续透传。
 - [x] 按需生成并持久化实例 CA，下载仅提供公钥证书。
 - [x] 可选 HTTPS MITM、HTTP/1.1 协商和请求响应采集，记录握手及证书错误。
 - [x] 证书固定、HTTP/2 only 等未支持场景有明确状态与说明。

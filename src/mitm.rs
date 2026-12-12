@@ -72,7 +72,16 @@ pub(super) fn load_or_create(dir: &std::path::Path) -> Result<Mitm> {
 impl Mitm {
     // 为目标主机生成站点证书并构建 TLS 服务端配置（强制 ALPN http/1.1）。
     fn server_config(&self, host: &str) -> Result<Arc<rustls::ServerConfig>> {
-        let name = host.split(':').next().unwrap_or(host);
+        let name = if let Ok(addr) = host.parse::<std::net::SocketAddr>() {
+            addr.ip().to_string()
+        } else if host.parse::<std::net::IpAddr>().is_ok() {
+            host.to_string()
+        } else {
+            host.rsplit_once(':')
+                .map(|(name, _)| name)
+                .unwrap_or(host)
+                .to_string()
+        };
         // CertificateParams::new 自动区分 IP 与 DNS 并写入对应 SAN。
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()])?;
         let now = time::OffsetDateTime::now_utc();

@@ -257,7 +257,7 @@ async fn write_batch(app: &App, batch: &[PendingRecord]) -> Result<()> {
             vec![Val::s(&r.id), Val::B(r.request.clone()), Val::B(r.response.clone())],
         ));
         stmts.push((
-            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body,search_url,search_title,request_truncated,response_truncated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body,search_url=excluded.search_url,search_title=excluded.search_title,request_truncated=excluded.request_truncated,response_truncated=excluded.response_truncated".into(),
+            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body,search_url,search_title,request_truncated,response_truncated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,wrapped=excluded.wrapped,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body,search_url=excluded.search_url,search_title=excluded.search_title,request_truncated=excluded.request_truncated,response_truncated=excluded.response_truncated".into(),
             vec![
                 Val::s(&r.id),
                 Val::s(&r.project),
@@ -481,6 +481,20 @@ mod tests {
             .unwrap();
         assert_eq!(body.request, vec![0xff]);
         assert_eq!(body.response, vec![0x80]);
+        drop(db);
+        let mut wrapper = record("a");
+        wrapper.wrapped = true;
+        app.capture.lock().await.push(wrapper);
+        flush(&app).await.unwrap();
+        let db = app.db.read().await;
+        let wrapped: (i64,) = db
+            .fetch_one("SELECT wrapped FROM flows WHERE id='a'", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            wrapped.0, 1,
+            "protocol detection must hide an existing connection wrapper"
+        );
         prune_project(&db, "project", 2).await.unwrap();
         let flows: (i64,) = db
             .fetch_one("SELECT COUNT(*) FROM flows", &[])
