@@ -193,8 +193,13 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         ms.sendall(mreq)
         while ms.recv(65536): pass
         ms.close()
-        time.sleep(.4)
-        mflows=api(f'/projects/{custom["id"]}/flows')
+        # Wait for committed records, not a delay shorter than the 500ms flush tick.
+        def multipart_flows():
+            rows=api(f'/projects/{custom["id"]}/flows')
+            complete={f['url'].rsplit('/',1)[-1] for f in rows if f['state']=='completed'}
+            return rows if {'upload','after-multipart'} <= complete else []
+        mflows=wait_flows(multipart_flows)
+        assert mflows, 'multipart and pipelined requests were not committed'
         pdet=api(f'/projects/{custom["id"]}/flows/'+next(f for f in mflows if f['url'].endswith('/upload'))['id'])
         assert pdet['request'].startswith(f'POST http://127.0.0.1:{fx}/upload HTTP/1.1'), pdet['request'][:120]
         phead=pdet['request'].split('\n\n')[0]
