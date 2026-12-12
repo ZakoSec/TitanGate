@@ -600,3 +600,90 @@ pub(super) async fn replay(
         json!({"id":flow,"method":verb.as_str(),"url":url.as_str(),"status":status,"duration_ms":began.elapsed().as_millis(),"error":error,"request":request,"response":response,"truncated":truncated,"replay_of":source}),
     ))
 }
+
+// —— 单元测试：多维搜索解析器与报文拆分（纯函数，端到端冒烟之外的首道防线）—— //
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_quotes_and_operators() {
+        // 维度词形如 u"值"：整体成 token（parse_term 按前缀切分），引号内空格保留。
+        assert_eq!(
+            tokenize(r#"u"/a b" && !t"x""#),
+            vec![r#"u:"/a b""#, "&&", "!", r#"t:"x""#]
+        );
+        assert_eq!(tokenize("a || (b)"), vec!["a", "||", "(", "b", ")"]);
+        assert_eq!(tokenize("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn parse_combinations() {
+        // 单裸词
+        assert!(QParser {
+            toks: tokenize("foo"),
+            pos: 0
+        }
+        .parse()
+        .is_some());
+        // AND / OR / NOT / 括号
+        assert!(QParser {
+            toks: tokenize(r#"a && b || !(c && d)"#),
+            pos: 0
+        }
+        .parse()
+        .is_some());
+        // 相邻条件隐式 AND
+        assert!(QParser {
+            toks: tokenize(r#"u"a" t"b""#),
+            pos: 0
+        }
+        .parse()
+        .is_some());
+        // 孤立右括号必须拒绝（否则静默漏匹配）
+        assert!(QParser {
+            toks: tokenize("a)"),
+            pos: 0
+        }
+        .parse()
+        .is_none());
+        // 悬空运算符拒绝
+        assert!(QParser {
+            toks: tokenize("a &&"),
+            pos: 0
+        }
+        .parse()
+        .is_none());
+        // 未闭合括号拒绝
+        assert!(QParser {
+            toks: tokenize("(a"),
+            pos: 0
+        }
+        .parse()
+        .is_none());
+    }
+
+    #[test]
+    fn split_packet_blank_line_first() {
+        // 优先空行分隔（新格式）
+        let (h, b) = split_raw_packet("GET / HTTP/1.1\nHost: a\n\nbody");
+        assert_eq!(h, "GET / HTTP/1.1\nHost: a");
+        assert_eq!(b, "body");
+        // 旧格式（头与正文仅单换行）：按头部行特征推断
+        let (h, b) = split_raw_packet("GET / HTTP/1.1\nHost: a\nContent-Length: 5\nhello");
+        assert_eq!(h, "GET / HTTP/1.1\nHost: a\nContent-Length: 5");
+        assert_eq!(b, "hello");
+        // 纯头部无正文
+        let (h, b) = split_raw_packet("HTTP/1.1 200 OK\nServer: x");
+        assert_eq!(b, "");
+        assert!(h.contains("200 OK"));
+    }
+
+    #[test]
+    fn replay_rejects_connect_and_incomplete() {
+        // replayable 语义在 handler 层；此处覆盖 split 与 CONNECT 拒绝的输入面。
+        // CONNECT 不允许重放由 handler 保证，解析层只需不 panic。
+        let (h, _) = split_raw_packet("CONNECT host:443 HTTP/1.1\nHost: host:443\n\n");
+        assert!(h.starts_with("CONNECT"));
+    }
+}

@@ -239,3 +239,30 @@ pub(crate) fn derive_meta(request: &str, response: &str) -> (String, String, Str
     let body = format!("{}\n{}", clip(req_body, 8192), clip(resp_body, 8192)).to_lowercase();
     (title, head, body)
 }
+
+// —— 单元测试：实体解码顺序（&amp; 最后替换，防 &amp;lt; 双重解码）—— //
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_decode_order() {
+        // 常规实体
+        assert_eq!(decode_entities("a &amp; b"), "a & b");
+        assert_eq!(decode_entities("&lt;script&gt;"), "<script>");
+        // &amp;lt; 是「字面量 &lt;」：单次解码，不得变成 <
+        assert_eq!(decode_entities("&amp;lt;"), "&lt;");
+        // 混合顺序
+        assert_eq!(decode_entities("&quot;&amp;&apos;"), "\"&'");
+        // 无实体原样返回
+        assert_eq!(decode_entities("plain"), "plain");
+    }
+
+    #[test]
+    fn title_extraction_prefers_utf8_lossy() {
+        // 提取器对二进制安全（from_utf8_lossy 输入不 panic）
+        let t = extract_title("noise <title>caf\u{e9}</title> tail");
+        assert_eq!(t, "café");
+        assert_eq!(extract_title("no title here"), "");
+    }
+}

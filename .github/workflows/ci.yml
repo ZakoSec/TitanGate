@@ -1,0 +1,37 @@
+# CI：每次 push/PR 验证格式、编译、单元测试与端到端冒烟。
+# Linux 容器里跑冒烟（e2e 覆盖代理转发/MITM/切库/迁移），防跨平台回退。
+name: ci
+on:
+  push:
+    branches: [main, "dev/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: 格式检查
+        run: cargo fmt --check
+      - name: 编译检查
+        run: cargo check --locked
+      - name: 单元测试
+        run: cargo test --locked
+      - name: 构建前端
+        run: |
+          cd web && npm ci && npm run build && cd ..
+      - name: 构建发布版（内嵌前端）
+        run: cargo build --release --locked
+      - name: 端到端冒烟（SQLite）
+        run: python3 tests/smoke.py
+      - name: 冒烟产物摘要
+        if: always()
+        run: echo "smoke completed"

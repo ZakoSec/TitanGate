@@ -1,0 +1,86 @@
+# Release：打 tag 自动产出 Linux 静态二进制与 macOS arm64 原生构建，附校验和。
+# - Linux 用 musl 静态链接（zigbuild 交叉编译，不挑发行版）
+# - macOS 在 macos-14（arm64）runner 原生编译
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            name: titangate-linux-amd64
+          - target: aarch64-unknown-linux-musl
+            name: titangate-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: 安装 cargo-zigbuild
+        run: pip install cargo-zigbuild
+      - name: 构建前端
+        run: cd web && npm ci && npm run build
+      - name: 交叉编译
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+      - name: 收集产物
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/titangate dist/${{ matrix.name }}
+          chmod +x dist/${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: 构建前端
+        run: cd web && npm ci && npm run build
+      - name: 原生编译
+        run: cargo build --release --locked
+      - name: 收集产物
+        run: |
+          mkdir -p dist
+          cp target/release/titangate dist/titangate-macos-arm64
+          chmod +x dist/titangate-macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: titangate-macos-arm64
+          path: dist/titangate-macos-arm64
+
+  release:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 校验和
+        run: |
+          cd dist
+          shasum -a 256 * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+          generate_release_notes: true

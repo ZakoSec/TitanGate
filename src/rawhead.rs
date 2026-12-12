@@ -40,7 +40,8 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     (0..=haystack.len() - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
 }
 
-// 首行为 "METHOD TARGET HTTP/x.y"（宽松：≥2 个空白分隔 token 且存在 HTTP/ 开头的 token）。
+// 首行为 "METHOD TARGET HTTP/x.y"：方法名须为字母（排除 "HTTP/1.1 200 OK" 之类
+// 响应状态行——其中的 HTTP/ token 恰好满足旧版的宽松校验），且存在 HTTP/ 开头的版本 token。
 fn is_request_head(head: &[u8]) -> bool {
     let line_end = head
         .windows(2)
@@ -49,9 +50,11 @@ fn is_request_head(head: &[u8]) -> bool {
         .unwrap_or(head.len());
     let first = String::from_utf8_lossy(&head[..line_end]);
     let mut tokens = first.split_whitespace();
-    tokens.next().is_some()
-        && tokens.count() >= 1
-        && first.split_whitespace().any(|t| t.starts_with("HTTP/"))
+    let method_ok = tokens
+        .next()
+        .map(|m| m.len() >= 2 && m.chars().all(|c| c.is_ascii_alphabetic()))
+        .unwrap_or(false);
+    method_ok && tokens.count() >= 1 && first.split_whitespace().any(|t| t.starts_with("HTTP/"))
 }
 
 // 头部字段值（ASCII 大小写不敏感），仅用于 Content-Length / Transfer-Encoding 判定。
@@ -221,5 +224,72 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RawCapture<S> {
     }
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()
+    }
+}
+
+// —— 单元测试：请求头帧校验与队列匹配 —— //
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_head_detection() {
+        assert!(is_request_head(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"));
+        assert!(is_request_head(b"POST /x HTTP/1.1\r\n\r\n"));
+        // 状态行不是请求行（响应窗口混入时不得入队）
+        assert!(!is_request_head(b"HTTP/1.1 200 OK\r\nHost: a\r\n\r\n"));
+        // 正文伪头部（multipart 里的 HTTP/ 字样）首行不像请求行
+        assert!(!is_request_head(
+            b"Content-Disposition: form\r\nHTTP/1.1 x\r\n\r\n"
+        ));
+        assert!(!is_request_head(b""));
+    }
+
+    #[test]
+    fn take_for_matches_request_line_only() {
+        let q = new_queue();
+        {
+            let mut q = q.lock().unwrap();
+            q.queue
+                .push_back(b"GET /a HTTP/1.1\r\nHost: a\r\n\r\n".to_vec());
+            q.queue
+                .push_back(b"POST /b HTTP/1.1\r\nHost: b\r\n\r\n".to_vec());
+        }
+        // 方法+目标都对上才出队
+        assert!(take_for(&q, "POST", "/b").unwrap().starts_with("POST /b"));
+        // 请求行不匹配的窗口被丢弃，不会错配给后续请求
+        assert!(take_for(&q, "GET", "/zzz").is_none());
+        // 再入一条 GET /a：上一条已被消费掉
+        {
+            let mut q = q.lock().unwrap();
+            q.queue.push_back(b"GET /a HTTP/1.1\r\n\r\n".to_vec());
+        }
+        assert!(take_for(&q, "GET", "/a").unwrap().starts_with("GET /a"));
+        assert!(take_for(&q, "GET", "/a").is_none());
+    }
+
+    #[test]
+    fn feed_skips_content_length_body() {
+        // keep-alive：POST 正文与下一请求同批到达时，不得吞下一请求的请求行
+        let q = new_queue();
+        let mut cap = RawCapture::new(std::io::Cursor::new(Vec::<u8>::new()), q.clone());
+        let req_head = b"POST /a HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n";
+        let mut wire = req_head.to_vec();
+        wire.extend_from_slice(b"BODYGET /b HTTP/1.1\r\nHost: h\r\n\r\n");
+        cap.feed(&wire);
+        assert!(take_for(&q, "POST", "/a").is_some(), "POST 头应入队");
+        assert!(
+            take_for(&q, "GET", "/b").is_some(),
+            "正文后的下一请求头不得被吞"
+        );
+    }
+
+    #[test]
+    fn feed_chunked_poisons_queue() {
+        let q = new_queue();
+        let mut cap = RawCapture::new(std::io::Cursor::new(Vec::<u8>::new()), q.clone());
+        cap.feed(b"POST /a HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nok\r\n");
+        assert!(q.lock().unwrap().poisoned, "chunked 请求应置毒停止捕获");
+        assert!(take_for(&q, "POST", "/a").is_none());
     }
 }
