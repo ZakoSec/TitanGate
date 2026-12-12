@@ -286,7 +286,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert ':18223' in c2['http'] and 'smoke_user2:P' not in c2['http'] and 'smoke_user2' in c2['http'], c2
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',c2['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
         reused=api('/projects',{'name':'Reuse','port':18222})  # 旧端口改走后可被新项目占用
-        # 删除：监听停止、流量与抓包文件一并清除
+        # 删除：监听停止、流量与正文一并清除
         api(f'/projects/{reused["id"]}/start',{})
         rc=api(f'/projects/{reused["id"]}/credentials',{})
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',rc['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
@@ -331,7 +331,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert 'Proxy-Authorization' not in detail['request']
         # 正文入库：captured 流量详情可读且不产生 captures 文件
         cap_dir=pathlib.Path(directory)/'captures'
-        assert not cap_dir.exists() or not any(cap_dir.iterdir()), '正文不应再落盘为文件'
+        assert not cap_dir.exists(), '新版不应创建 captures 目录'
         # WebSocket 实时推送：订阅后经代理发一条请求，应收到对应流量事件。
         ws_cookie='; '.join(f'{c.name}={c.value}' for c in cookies)
         event=ws_collect(21488,ws_cookie,pid,lambda: curl(cred['http']),lambda e: e.get('url')==target)
@@ -342,7 +342,13 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api(f'/projects/{pid}/start',{})
         shutdown_url=f'http://127.0.0.1:{server.server_port}/before-shutdown'
         subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',cred['http'],shutdown_url],capture_output=True,check=True)
+        # Retired migration must not scan, import or delete leftover legacy files.
+        cap_dir.mkdir()
+        (cap_dir/'legacy-orphan.json').write_bytes(b'legacy-sentinel')
+        (cap_dir/'legacy-partial.tmp').write_bytes(b'partial-sentinel')
         proc.terminate();proc.wait(timeout=10);launch()
+        assert (cap_dir/'legacy-orphan.json').read_bytes()==b'legacy-sentinel'
+        assert (cap_dir/'legacy-partial.tmp').read_bytes()==b'partial-sentinel'
         shutdown_rows=[f for f in api(f'/projects/{pid}/flows') if f['url']==shutdown_url and f['state']=='completed']
         assert shutdown_rows, 'SIGTERM must flush completed captures before exiting'
         assert next(p for p in api('/projects') if p['id']==pid)['running']

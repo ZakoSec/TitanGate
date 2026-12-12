@@ -432,7 +432,7 @@ pub(super) async fn settings(
         json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":running,"mitm":mitm,"bind":effective_bind(&a,&bind),"bind_addr":bind,"connect_host":connect_host}),
     ))
 }
-// 删除项目：停止监听、清理流量记录与抓包文件。
+// 删除项目：停止监听、事务清理流量记录与正文。
 pub(super) async fn delete_project(
     State(a): State<Shared>,
     h: HeaderMap,

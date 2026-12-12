@@ -361,7 +361,7 @@ password: `+J.admin_password,()=>A("新库管理员凭据已复制"),()=>A("浏�
         <div class="m-head"><b>🗑 删除项目</b><button class="btn sm ghost" @click="del.open = false">✕</button></div>
         <div class="m-body">
           <p style="margin: 4px 0 10px">确定删除项目「{{del.project && del.project.name}}」？</p>
-          <p class="dim">将停止其代理监听，并删除全部流量记录与抓包文件；已配置该代理的工具会立即失联。此操作不可恢复。</p>
+          <p class="dim">将停止其代理监听，并删除全部流量记录与报文正文；已配置该代理的工具会立即失联。此操作不可恢复。</p>
         </div>
         <div class="m-foot">
           <button class="btn ghost" @click="del.open = false">取消</button>

@@ -27,7 +27,6 @@ SQLite 采用原生单文件部署。Docker 用于 PostgreSQL 等服务组件，
 ```text
 titangate-data/
 ├── db/titangate.sqlite
-├── captures/
 ├── keys/master.key
 └── .env                      # 管理员账密与数据库选择（0600）
 ```

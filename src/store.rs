@@ -298,20 +298,6 @@ impl<'r> FromRow<'r, PgRow> for BodyRow {
     }
 }
 impl Db {
-    // 正文按行 upsert：flows 与 bodies 各自一条语句，同一连接先后写入。
-    pub(crate) async fn upsert_body(
-        &self,
-        flow_id: &str,
-        request: &[u8],
-        response: &[u8],
-        replay_of: &str,
-    ) -> Result<()> {
-        self.execute(
-            "INSERT INTO bodies(flow_id,request,response,replay_of) VALUES(?,?,?,?) ON CONFLICT(flow_id) DO UPDATE SET request=excluded.request,response=excluded.response,replay_of=excluded.replay_of",
-            &[Val::s(flow_id), Val::B(request.to_vec()), Val::B(response.to_vec()), Val::s(replay_of)],
-        )
-        .await
-    }
     pub(crate) async fn read_body(&self, flow_id: &str) -> Result<Option<BodyRow>> {
         self.fetch_optional(
             "SELECT request,response,replay_of FROM bodies WHERE flow_id=?",

@@ -1,7 +1,6 @@
 mod api;
 mod envfile;
 mod history;
-mod migrate_captures;
 mod mitm;
 mod state;
 pub(crate) use state::*;
@@ -39,9 +38,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     // 依赖树可能同时启用 ring 与 aws-lc-rs feature，显式选定进程级 TLS provider。
     let _ = rustls::crypto::ring::default_provider().install_default();
-    for d in ["captures", "keys"] {
-        std::fs::create_dir_all(args.data_dir.join(d))?;
-    }
+    std::fs::create_dir_all(args.data_dir.join("keys"))?;
     // .env（数据目录内）：默认管理员账号与数据库选择；启动即收紧权限。
     envfile::migrate_legacy(&args.data_dir);
     let env = envfile::load(&args.data_dir);
@@ -197,7 +194,6 @@ async fn main() -> Result<()> {
             .unwrap_or(0),
         hub: tokio::sync::broadcast::channel(256).0,
     });
-    migrate_captures::run(&app).await;
     // 流量批量落库 flusher：与实例同生命周期（Weak 持有，切换数据库后仍指向本实例）。
     {
         let weak = std::sync::Arc::downgrade(&app);
