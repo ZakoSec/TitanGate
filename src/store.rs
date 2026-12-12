@@ -140,6 +140,37 @@ impl Db {
             Ok(())
         })
     }
+    // 在单事务中执行多组语句：组内按序执行，任一失败整体回滚。
+    // flows 与 bodies 的成对写入必须经此保持行/正文一致。
+    pub(crate) async fn with_tx<S: AsRef<str>>(&self, statements: &[(S, Vec<Val>)]) -> Result<()> {
+        match self {
+            Db::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                for (sql, args) in statements {
+                    let mut q = sqlx::query::<Sqlite>(sql.as_ref());
+                    for a in args {
+                        q = a.bind_sqlite(q);
+                    }
+                    q.execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            }
+            Db::Pg(pool) => {
+                let mut tx = pool.begin().await?;
+                for (sql, args) in statements {
+                    let full = Self::pg_sql(sql.as_ref());
+                    let mut q = sqlx::query::<Postgres>(&full);
+                    for a in args {
+                        q = a.bind_pg(q);
+                    }
+                    q.execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
     pub(super) async fn fetch_one<T>(&self, sql: &str, args: &[Val]) -> Result<T>
     where
         T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow>,

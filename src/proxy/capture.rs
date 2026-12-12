@@ -1,6 +1,29 @@
 // 流量落库与检索元数据派生：标题提取与头/正文小写检索 blob。
+// 写入经内存有界队列攒批，由后台 flusher 单事务批量写库并做保留淘汰。
 use super::Proxy;
 use crate::*;
+use std::collections::VecDeque;
+
+/// 待落库流量记录（save_record 入队，write_batch 单事务批量写库）。
+pub(super) struct PendingRecord {
+    id: String,
+    project: String,
+    state: String,
+    method: String,
+    url: String,
+    status: u16,
+    elapsed: u128,
+    error: String,
+    request: Vec<u8>,
+    response: Vec<u8>,
+    truncated: bool,
+    wrapped: bool,
+    title: String,
+    search_head: String,
+    search_body: String,
+    search_url: String,
+    search_title: String,
+}
 
 pub(super) async fn save_record(
     p: &Proxy,
@@ -16,39 +39,148 @@ pub(super) async fn save_record(
     truncated: bool,
     wrapped: bool,
 ) {
-    // 报文正文直接入 bodies 表（原始字节，与 flows 同库）：单库存储、
-    // 事务一致，且切换 PostgreSQL 时正文随库走。旧 captures/*.json 由启动
-    // 导入器迁移后删除（见 main.rs import_captures）。
-    let request_bytes = request.as_bytes().to_vec();
-    let response_bytes = response.as_bytes().to_vec();
-    let result: Result<()> = async {
-        p.app.db.read().await.upsert_body(id, &request_bytes, &response_bytes, "").await?;
-        // 检索元数据仅在完成态派生：中间态先落空串，完成时随 upsert 覆盖。
-        // search_url/search_title 为 Rust 全 Unicode 小写副本，供 u"/t" 检索
-        // 跨后端一致（SQLite 的 SQL lower() 仅 ASCII）。
-        let (title, search_head, search_body) = if state == "completed" {
-            derive_meta(&request, &response)
-        } else {
-            (String::new(), String::new(), String::new())
-        };
-        let search_url = url.to_lowercase();
-        let search_title = title.to_lowercase();
-        p.app.db.read().await.execute(
-            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body,search_url,search_title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body,search_url=excluded.search_url,search_title=excluded.search_title",
-            &[Val::s(id), Val::s(&p.project), Val::i(now()), Val::s(method), Val::s(url), Val::i(status as i64), Val::i(elapsed as i64), Val::s(error), Val::i(truncated as i64), Val::s(state), Val::i(wrapped as i64), Val::s(title), Val::s(search_head), Val::s(search_body), Val::s(search_url), Val::s(search_title)],
-        ).await?;
-        Ok(())
-    }
+    let (title, search_head, search_body) = if state == "completed" {
+        derive_meta(&request, &response)
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    queue_capture(PendingRecord {
+        id: id.to_string(),
+        project: p.project.clone(),
+        state: state.to_string(),
+        method: method.to_string(),
+        url: url.to_string(),
+        status,
+        elapsed,
+        error: error.to_string(),
+        request: request.into_bytes(),
+        response: response.into_bytes(),
+        truncated,
+        wrapped,
+        title: title.clone(),
+        search_head,
+        search_body,
+        search_url: url.to_lowercase(),
+        search_title: title.to_lowercase(),
+    })
     .await;
-    if let Err(e) = result {
-        eprintln!("capture failure: {e}")
-    }
     // 无论成功失败都广播一次事件，前端据此实时拉取。
     let _ = p.app.hub.send((
         p.project.clone(),
         json!({"id":id,"created_at":now(),"method":method,"url":url,"status":status,"duration_ms":elapsed as i64,"error":error,"truncated":truncated,"state":state}),
     ));
 }
+
+// —— 批量落库队列：内存有界队列 + 后台刷写 —— //
+// 高并发下每请求两个大事务会顶满 SQLite 单写锁：攒批后单事务写 N 条，
+// 既削峰又保证 flows+bodies 成对原子。队列满时丢最旧（保新弃旧，代理转发不受影响）。
+const QUEUE_MAX: usize = 8192;
+const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+// 每项目保留的最大流量条数：批量提交后按项目淘汰更旧行（flows+bodies 同事务）。
+const RETAIN_PER_PROJECT: i64 = 20_000;
+
+async fn queue_capture(rec: PendingRecord) {
+    let mut q = capture_queue().lock().await;
+    if q.len() >= QUEUE_MAX {
+        // 队列满：丢最旧腾位（旧记录本就会被保留策略淘汰）。
+        q.pop_front();
+    }
+    q.push_back(rec);
+}
+
+// 后台刷写：每 FLUSH_INTERVAL 一拍，队列有多少写多少——
+// 低流量至多延迟 500ms 落库；高并发时一拍天然合并 500ms 窗口内的突发为单事务。
+pub(crate) async fn flusher(app: std::sync::Weak<App>) {
+    let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
+    loop {
+        ticker.tick().await;
+        let batch: Vec<PendingRecord> = capture_queue().lock().await.drain(..).collect();
+        if batch.is_empty() {
+            continue;
+        }
+        if let Some(app) = app.upgrade() {
+            write_batch(&app, &batch).await;
+        }
+    }
+}
+
+// 单事务写一批：bodies/flows 成对；随后对涉及项目做保留淘汰（另一事务）。
+async fn write_batch(app: &App, batch: &[PendingRecord]) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut stmts: Vec<(String, Vec<Val>)> = Vec::with_capacity(batch.len() * 2);
+    for r in batch {
+        stmts.push((
+            "INSERT INTO bodies(flow_id,request,response,replay_of) VALUES(?,?,?,'') ON CONFLICT(flow_id) DO UPDATE SET request=excluded.request,response=excluded.response".into(),
+            vec![Val::s(&r.id), Val::B(r.request.clone()), Val::B(r.response.clone())],
+        ));
+        stmts.push((
+            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body,search_url,search_title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body,search_url=excluded.search_url,search_title=excluded.search_title".into(),
+            vec![
+                Val::s(&r.id),
+                Val::s(&r.project),
+                Val::i(now()),
+                Val::s(&r.method),
+                Val::s(&r.url),
+                Val::i(r.status as i64),
+                Val::i(r.elapsed as i64),
+                Val::s(&r.error),
+                Val::i(r.truncated as i64),
+                Val::s(&r.state),
+                Val::i(r.wrapped as i64),
+                Val::s(&r.title),
+                Val::s(&r.search_head),
+                Val::s(&r.search_body),
+                Val::s(&r.search_url),
+                Val::s(&r.search_title),
+            ],
+        ));
+    }
+    let projects: Vec<String> = batch.iter().map(|r| r.project.clone()).collect();
+    if let Err(e) = app.db.read().await.with_tx(&stmts).await {
+        eprintln!("capture batch write failed ({e}); {} 条丢弃", batch.len());
+        return;
+    }
+    prune_projects(app, &projects).await;
+}
+
+// 按项目保留策略淘汰：flows 超 RETAIN_PER_PROJECT 时删最旧行，bodies 随行同事务。
+async fn prune_projects(app: &App, projects: &[String]) {
+    for project in projects {
+        let excess: Vec<(String,)> = app
+            .db
+            .read()
+            .await
+            .fetch_all(
+                "SELECT id FROM flows WHERE project=? ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET ?",
+                &[Val::s(project), Val::i(RETAIN_PER_PROJECT)],
+            )
+            .await
+            .unwrap_or_default();
+        if excess.is_empty() {
+            continue;
+        }
+        let mut stmts = Vec::with_capacity(excess.len() * 2);
+        for (id,) in &excess {
+            stmts.push((
+                "DELETE FROM bodies WHERE flow_id=?".to_string(),
+                vec![Val::s(id)],
+            ));
+            stmts.push(("DELETE FROM flows WHERE id=?".to_string(), vec![Val::s(id)]));
+        }
+        if let Err(e) = app.db.read().await.with_tx(&stmts).await {
+            eprintln!("retention prune failed for {project}: {e}");
+        }
+    }
+}
+
+// 进程级单例（lazy）：队列与刷写信号，避免给 App 加生命周期相关的字段。
+fn capture_queue() -> &'static Mutex<VecDeque<PendingRecord>> {
+    static Q: std::sync::OnceLock<Mutex<VecDeque<PendingRecord>>> = std::sync::OnceLock::new();
+    Q.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
 // —— 检索元数据派生：报文文本为 "…\n{头}\n\n{正文}" —— //
 fn split_sections(packet: &str) -> (&str, &str) {
     packet.split_once("\n\n").unwrap_or((packet, ""))

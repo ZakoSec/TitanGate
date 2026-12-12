@@ -195,6 +195,11 @@ async fn main() -> Result<()> {
         hub: tokio::sync::broadcast::channel(256).0,
     });
     migrate_captures::run(&app).await;
+    // 流量批量落库 flusher：与实例同生命周期（Weak 持有，切换数据库后仍指向本实例）。
+    {
+        let weak = std::sync::Arc::downgrade(&app);
+        tokio::spawn(proxy::capture::flusher(weak));
+    }
     for (id,) in app
         .db
         .read()

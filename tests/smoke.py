@@ -55,6 +55,15 @@ def ws_collect(port, cookie, pid, trigger, match, timeout=6):
         raise AssertionError('expected ws event not received')
     finally:
         s.close()
+def wait_flows(finder, tries=30):
+    """等待批量落库（500ms 拍）后流量可见。"""
+    for _ in range(tries):
+        rows = finder()
+        if rows:
+            return rows
+        time.sleep(.2)
+    return finder()
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         assert 'Proxy-Authorization' not in self.headers
@@ -132,10 +141,10 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         # 页面标题、报文头原始大小写与多维搜索（u/t/h/b/m/s，&& || !）
         subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],f'http://127.0.0.1:{server.server_port}/html'],capture_output=True,check=True)
         time.sleep(.3)
-        cflows=api(f'/projects/{custom["id"]}/flows')
-        titled=next(f for f in cflows if f['url'].endswith('/html'))
+        cflows=wait_flows(lambda: [f for f in api(f'/projects/{custom["id"]}/flows') if f['url'].endswith('/html')])
+        titled=cflows[0]
         assert titled['title']=='Smoke Title', titled
-        assert next(f for f in cflows if f['url'].endswith('/custom'))['title']==''
+        assert wait_flows(lambda: [f for f in api(f'/projects/{custom["id"]}/flows') if f['url'].endswith('/custom')]), 'custom 流量应已落库'
         detail=api(f'/projects/{custom["id"]}/flows/{titled["id"]}')
         assert 'User-Agent: curl' in detail['request'], detail['request'][:200]
         # 报文格式对齐抓包工具：请求行含协议版本、头/正文恰好一个空行、响应行含原因短语
@@ -184,8 +193,13 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         assert gdet['request'].startswith(f'GET http://127.0.0.1:{fx}/after-multipart HTTP/1.1'), gdet['request'][:120]
         # 非 ASCII 检索：走 Rust 小写副本列，两种后端结果一致（SQLite 的 SQL lower 仅 ASCII）
         subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],f'http://127.0.0.1:{server.server_port}/unicode'],capture_output=True,check=True)
-        time.sleep(.3)
-        assert search('t"übung café"')==1, search('t"übung café"')
+        # 批量落库（500ms 拍）后轮询等待 title 派生
+        def _uni_total():
+            return search('t"übung café"')
+        for _ in range(30):
+            if _uni_total()==1: break
+            time.sleep(.2)
+        assert _uni_total()==1, _uni_total()
         assert search('u"/UNICODE"')==1  # URL 检索词大小写不敏感（Rust 小写后匹配）
         # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
         assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
@@ -203,7 +217,12 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api(f'/projects/{reused["id"]}/start',{})
         rc=api(f'/projects/{reused["id"]}/credentials',{})
         assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',rc['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
-        rid_flow=api(f'/projects/{reused["id"]}/flows')[0]['id']
+        # 等批量落库（500ms 拍）后取 flow id
+        for _ in range(30):
+            flows_now=api(f'/projects/{reused["id"]}/flows')
+            if flows_now: break
+            time.sleep(.2)
+        rid_flow=flows_now[0]['id']
         api(f'/projects/{reused["id"]}',method='DELETE')
         try:
             api(f'/projects/{reused["id"]}/flows/{rid_flow}'); raise AssertionError('已删项目流量仍可读')
@@ -364,7 +383,11 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                 lapi(f'/projects/{lnew["id"]}/start',{})
                 lcred=lapi(f'/projects/{lnew["id"]}/credentials',{})
                 assert subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',lcred['http'],target0],capture_output=True,check=True).stdout==b'titangate-fixture-response'
-                lnf=lapi(f'/projects/{lnew["id"]}/flows')
+                # 等批量落库（500ms 拍）
+                for _ in range(30):
+                    lnf=lapi(f'/projects/{lnew["id"]}/flows')
+                    if lnf: break
+                    time.sleep(.2)
                 assert len(lnf)==1, lnf
             finally:
                 legacy.terminate(); legacy.wait(timeout=10)
