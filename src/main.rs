@@ -174,6 +174,9 @@ async fn main() -> Result<()> {
     let root_ca = mitm::load_or_create(&args.data_dir)?;
     let app = Arc::new(App {
         db: RwLock::new(db),
+        lifecycle: Mutex::new(()),
+        capture: Mutex::new(Default::default()),
+        capture_flush: Mutex::new(()),
         db_target: std::sync::Mutex::new(selection),
         database_locked: locked,
         dir: args.data_dir,
@@ -211,10 +214,27 @@ async fn main() -> Result<()> {
             eprintln!("项目 {id} 恢复失败: {e}");
         }
     }
-    let router = api::routes(app);
+    let router = api::routes(app.clone());
     let listener = TcpListener::bind(&args.listen).await?;
     println!("TitanGate http://{}", args.listen);
-    axum::serve(listener, router).await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, router).with_graceful_shutdown(async {
+        let _ = shutdown_rx.await;
+    });
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result?,
+        _ = shutdown_signal() => {
+            let _ = shutdown_tx.send(());
+            let _lifecycle = app.lifecycle.lock().await;
+            api::system::stop_all(&app).await;
+            proxy::capture::flush(&app).await?;
+            let db = app.db.read().await;
+            db.execute("UPDATE flows SET state='interrupted',error='服务停止时连接未结束' WHERE state IN ('connecting','active')", &[]).await?;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut server).await;
+        }
+    }
     Ok(())
 }
 async fn asset(uri: axum::http::Uri) -> Response {
@@ -239,4 +259,17 @@ async fn asset(uri: axum::http::Uri) -> Response {
         return ([("content-type", "text/html")], file.data.into_owned()).into_response();
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

@@ -32,6 +32,10 @@ pub(crate) use tokio::{
 pub(crate) struct App {
     // 当前数据库连接池：运行时可在「存储切换」中被整体替换（先停全部代理再换）。
     pub(crate) db: RwLock<Db>,
+    // Serialize project mutations, replay and database switches.
+    pub(crate) lifecycle: Mutex<()>,
+    pub(crate) capture: Mutex<crate::proxy::capture::CaptureQueue>,
+    pub(crate) capture_flush: Mutex<()>,
     // 当前数据库选择原文：空串=数据目录默认 SQLite；路径=SQLite 文件；postgres://…=PG。
     pub(crate) db_target: std::sync::Mutex<String>,
     // 启动参数 --database 显式指定时为 true：切换仅本次运行有效，不写入 .env。

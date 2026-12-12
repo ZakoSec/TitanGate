@@ -435,6 +435,7 @@ pub(super) async fn replay(
     Path((id, source)): Path<(String, String)>,
     Json(input): Json<ReplayInput>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     let db = a.db.read().await;
     owned_db(&a, &db, &h, &id).await?;
     let source_row: ReplayRow = db
@@ -452,6 +453,16 @@ pub(super) async fn replay(
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "仅支持重放已完成且完整保存的 HTTP 请求，隧道记录无法重放".into(),
+        ));
+    }
+    let source_body = db
+        .read_body(&source)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "正文缺失".into()))?;
+    if std::str::from_utf8(&source_body.request).is_err() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "二进制请求不能通过文本重放器重放，请使用原始报文数据".into(),
         ));
     }
     if input.request.len() > 1024 * 1024 + 64 * 1024 {
@@ -553,20 +564,22 @@ pub(super) async fn replay(
             }
             (
                 status,
-                format!(
-                    "HTTP/1.1 {} {}\n{h}\n\n{}",
-                    status,
-                    axum::http::StatusCode::from_u16(status)
-                        .ok()
-                        .and_then(|s| s.canonical_reason())
-                        .unwrap_or(""),
-                    String::from_utf8_lossy(&bytes)
+                proxy::http::packet_bytes(
+                    &format!(
+                        "HTTP/1.1 {} {}\n{h}\n\n",
+                        status,
+                        axum::http::StatusCode::from_u16(status)
+                            .ok()
+                            .and_then(|s| s.canonical_reason())
+                            .unwrap_or(""),
+                    ),
+                    &bytes,
                 ),
                 error,
                 truncated,
             )
         }
-        Err(e) => (502, String::new(), e.to_string(), false),
+        Err(e) => (502, Vec::new(), e.to_string(), false),
     };
     let request = format!(
         "{} {} HTTP/1.1\n{}\n\n{}",
@@ -575,29 +588,21 @@ pub(super) async fn replay(
         proxy::safe_headers(&headers),
         body
     );
-    let (title, search_head, search_body) = proxy::derive_meta(&request, &response);
+    let (title, search_head, search_body) =
+        proxy::derive_meta(&request, &String::from_utf8_lossy(&response));
     let flow = uuid::Uuid::new_v4().to_string();
-    // 重放正文入 bodies 表（保留 replay_of 溯源列）。
-    a.db.read()
-        .await
-        .upsert_body(
-            &flow,
-            request.as_bytes(),
-            response.as_bytes(),
-            source.as_str(),
-        )
-        .await?;
-    a.db.read().await.execute(
-        "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,title,search_head,search_body) VALUES(?,?,?,?,?,?,?,?,?,'completed',?,?,?)",
-        &[Val::s(&flow), Val::s(&id), Val::i(now()), Val::s(verb.as_str()), Val::s(url.as_str()), Val::i(status as i64), Val::i(began.elapsed().as_millis() as i64), Val::s(&error), Val::i(truncated as i64), Val::s(title), Val::s(search_head), Val::s(search_body)],
-    )
-    .await?;
+    db.with_tx(&[
+        ("INSERT INTO bodies(flow_id,request,response,replay_of) VALUES(?,?,?,?)".to_string(),
+            vec![Val::s(&flow),Val::B(request.as_bytes().to_vec()),Val::B(response.clone()),Val::s(&source)]),
+        ("INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,title,search_head,search_body,search_url,search_title,response_truncated) VALUES(?,?,?,?,?,?,?,?,?,'completed',?,?,?,?,?,?)".to_string(),
+            vec![Val::s(&flow),Val::s(&id),Val::i(now()),Val::s(verb.as_str()),Val::s(url.as_str()),Val::i(status as i64),Val::i(began.elapsed().as_millis() as i64),Val::s(&error),Val::i(truncated as i64),Val::s(&title),Val::s(search_head),Val::s(search_body),Val::s(url.as_str().to_lowercase()),Val::s(title.to_lowercase()),Val::i(truncated as i64)]),
+    ]).await?;
     let _ = a.hub.send((
         id.clone(),
         json!({"id":flow,"created_at":now(),"method":verb.as_str(),"url":url.as_str(),"status":status,"duration_ms":began.elapsed().as_millis() as i64,"error":error,"truncated":truncated,"state":"completed"}),
     ));
     Ok(Json(
-        json!({"id":flow,"method":verb.as_str(),"url":url.as_str(),"status":status,"duration_ms":began.elapsed().as_millis(),"error":error,"request":request,"response":response,"truncated":truncated,"replay_of":source}),
+        json!({"id":flow,"method":verb.as_str(),"url":url.as_str(),"status":status,"duration_ms":began.elapsed().as_millis(),"error":error,"request":request,"response":String::from_utf8_lossy(&response),"response_base64":STANDARD.encode(&response),"truncated":truncated,"replay_of":source}),
     ))
 }
 

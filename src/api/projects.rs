@@ -74,6 +74,7 @@ pub(super) async fn create(
     h: HeaderMap,
     Json(p): Json<NewProject>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     let owner = cookie_username(&a, &h)?;
     if p.name.trim().is_empty() || p.name.len() > 300 || p.description.len() > 4000 {
         return Err(ApiError(
@@ -284,6 +285,7 @@ pub(super) async fn settings(
     Path(id): Path<String>,
     Json(s): Json<Settings>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     let db = a.db.read().await;
     owned_db(&a, &db, &h, &id).await?;
     let row: ProjectRow = db
@@ -436,18 +438,25 @@ pub(super) async fn delete_project(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     let db = a.db.read().await;
     owned_db(&a, &db, &h, &id).await?;
     drop(db);
     if let Some(mut tasks) = a.runs.lock().await.remove(&id) {
         drain_tasks(&mut tasks).await;
     }
+    // Finish every pending write before deletion so the flusher cannot resurrect rows.
+    proxy::capture::flush(&a).await?;
     let db = a.db.read().await;
-    db.delete_bodies(&id).await?;
-    db.execute("DELETE FROM flows WHERE project=?", &[Val::s(&id)])
-        .await?;
-    db.execute("DELETE FROM projects WHERE id=?", &[Val::s(&id)])
-        .await?;
+    db.with_tx(&[
+        (
+            "DELETE FROM bodies WHERE flow_id IN (SELECT id FROM flows WHERE project=?)",
+            vec![Val::s(&id)],
+        ),
+        ("DELETE FROM flows WHERE project=?", vec![Val::s(&id)]),
+        ("DELETE FROM projects WHERE id=?", vec![Val::s(&id)]),
+    ])
+    .await?;
     Ok(Json(json!({"ok":true})))
 }
 pub(super) async fn start(
@@ -455,10 +464,11 @@ pub(super) async fn start(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     let db = a.db.read().await;
     owned_db(&a, &db, &h, &id).await?;
     drop(db);
-    start_proxy(a, &id)
+    start_proxy(a.clone(), &id)
         .await
         .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
     Ok(Json(json!({"ok":true})))
@@ -468,6 +478,7 @@ pub(super) async fn stop(
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     let db = a.db.read().await;
     owned_db(&a, &db, &h, &id).await?;
     if let Some(mut tasks) = a.runs.lock().await.remove(&id) {

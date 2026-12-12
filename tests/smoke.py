@@ -14,7 +14,7 @@ def read_env(path):
             out[k.strip()] = v.strip()
     return out
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BINARY = ROOT / 'target/release/titangate'
+BINARY = pathlib.Path(os.environ.get('TITANGATE_TEST_BINARY', ROOT / 'target/release/titangate'))
 def ws_collect(port, cookie, pid, trigger, match, timeout=6):
     """最小 RFC6455 客户端：完成升级握手后执行 trigger，读取文本帧直到 match 命中或超时。"""
     key = base64.b64encode(os.urandom(16)).decode()
@@ -69,12 +69,23 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         assert 'Proxy-Authorization' not in self.headers
         if self.path == '/html':
             content = b'<html><head><title>Smoke Title</title></head><body>hello html body keyword</body></html>'
+        elif self.path == '/binary-response':
+            content = bytes(range(256))
+        elif self.path == '/large-response':
+            content = b'y' * (1024*1024+17)
         elif self.path == '/unicode':
             content = '<html><head><title>Übung Café</title></head><body>unicode ok</body></html>'.encode()
         else:
             content = b'titangate-fixture-response'
         is_html = self.path in ('/html','/unicode')
         self.send_response(200); self.send_header('Content-Type','text/html; charset=utf-8' if is_html else 'text/plain'); self.send_header('Content-Length', str(len(content))); self.end_headers(); self.wfile.write(content)
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        content = body if self.path.startswith('/echo') else b'ok'
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
     def log_message(self,*args): pass
 server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture)
 threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -201,6 +212,66 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
             time.sleep(.2)
         assert _uni_total()==1, _uni_total()
         assert search('u"/UNICODE"')==1  # URL 检索词大小写不敏感（Rust 小写后匹配）
+        # Byte fidelity: forwarding and persisted base64 must retain arbitrary binary.
+        def post_capture(path, payload):
+            target = f'http://127.0.0.1:{server.server_port}{path}'
+            result = subprocess.run(['curl','--silent','--show-error','--max-time','10',
+                '--noproxy','','--proxy',custom_cred['http'],'--data-binary','@-',target],
+                input=payload,capture_output=True,check=True)
+            rows = wait_flows(lambda: [f for f in api(f'/projects/{custom["id"]}/flows')
+                if f['url']==target and f['state']=='completed'])
+            assert rows, path
+            detail = api(f'/projects/{custom["id"]}/flows/{rows[0]["id"]}')
+            return result.stdout, detail
+        binary = bytes(range(256)) * 4
+        output, bd = post_capture('/echo-binary', binary)
+        assert output == binary
+        assert base64.b64decode(bd['request_base64']).split(b'\n\n',1)[1] == binary
+        assert base64.b64decode(bd['response_base64']).split(b'\n\n',1)[1] == binary
+        assert bd['request_utf8'] is False and not bd['truncated']
+        try:
+            api(f'/projects/{custom["id"]}/flows/{bd["id"]}/replay',
+                {'url':bd['url'],'request':bd['request']})
+            raise AssertionError('binary request accepted by text replay')
+        except urllib.error.HTTPError as e: assert e.code==400
+        # Oversized request with a small response must be marked truncated.
+        output, big = post_capture('/large-upload', b'x' * (1024*1024+17))
+        assert output == b'ok'
+        assert big['truncated'] and big['request_truncated'] and not big['response_truncated'], big.keys()
+        assert len(base64.b64decode(big['request_base64']).split(b'\n\n',1)[1]) == 1024*1024
+        try:
+            api(f'/projects/{custom["id"]}/flows/{big["id"]}/replay',
+                {'url':big['url'],'request':big['request']})
+            raise AssertionError('truncated request accepted by replay')
+        except urllib.error.HTTPError as e: assert e.code==400
+        # Text replay persists response bytes and derives searchable URL metadata.
+        replay = api(f'/projects/{custom["id"]}/flows/{titled["id"]}/replay',
+            {'url':f'http://127.0.0.1:{server.server_port}/echo-replayed',
+             'request':'POST /echo-replayed HTTP/1.1\nContent-Type: text/plain\n\nhello'})
+        assert replay['response'].endswith('hello')
+        assert search('u"/echo-replayed"') == 1
+        replay_binary = api(f'/projects/{custom["id"]}/flows/{titled["id"]}/replay',
+            {'url':f'http://127.0.0.1:{server.server_port}/binary-response',
+             'request':'GET /binary-response HTTP/1.1\n\n'})
+        assert base64.b64decode(replay_binary['response_base64']).split(b'\n\n',1)[1] == bytes(range(256))
+        subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',custom_cred['http'],
+            f'http://127.0.0.1:{server.server_port}/large-response'],capture_output=True,check=True)
+        large_res = wait_flows(lambda: [f for f in api(f'/projects/{custom["id"]}/flows')
+            if f['url'].endswith('/large-response') and f['state']=='completed'])[0]
+        assert large_res['truncated'] and large_res['response_truncated'] and not large_res['request_truncated']
+        # Deleting a project immediately after forwarding cannot leave queued orphan rows.
+        disposable=api('/projects',{'name':'queued-delete','port':18225})
+        dp=disposable['id']
+        dc=api(f'/projects/{dp}/credentials',{})
+        api(f'/projects/{dp}/start',{})
+        subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',dc['http'],
+            f'http://127.0.0.1:{server.server_port}/queued-delete'],capture_output=True,check=True)
+        api(f'/projects/{dp}',method='DELETE')
+        time.sleep(.6)
+        if not os.environ.get('TITANGATE_TEST_DATABASE'):
+            with sqlite3.connect(pathlib.Path(directory)/'db/titangate.sqlite') as check_db:
+                assert check_db.execute('SELECT COUNT(*) FROM flows WHERE project=?',(dp,)).fetchone()[0] == 0
+                assert check_db.execute('SELECT COUNT(*) FROM bodies WHERE flow_id NOT IN (SELECT id FROM flows)').fetchone()[0] == 0
         # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
         assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
         try:
@@ -263,10 +334,15 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         ws_cookie='; '.join(f'{c.name}={c.value}' for c in cookies)
         event=ws_collect(21488,ws_cookie,pid,lambda: curl(cred['http']),lambda e: e.get('url')==target)
         assert event and event.get('method')=='GET', event
+        assert api(f'/projects/{pid}/flows/{event["id"]}')["id"] == event["id"]
         api(f'/projects/{pid}/stop',{})
         assert not next(p for p in api('/projects') if p['id']==pid)['running']
         api(f'/projects/{pid}/start',{})
+        shutdown_url=f'http://127.0.0.1:{server.server_port}/before-shutdown'
+        subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',cred['http'],shutdown_url],capture_output=True,check=True)
         proc.terminate();proc.wait(timeout=10);launch()
+        shutdown_rows=[f for f in api(f'/projects/{pid}/flows') if f['url']==shutdown_url and f['state']=='completed']
+        assert shutdown_rows, 'SIGTERM must flush completed captures before exiting'
         assert next(p for p in api('/projects') if p['id']==pid)['running']
         assert api(f'/projects/{pid}/credentials',{})==cred
         assert 'titangate-fixture-response' in api(f'/projects/{pid}/flows/{record["id"]}')['response']
@@ -313,8 +389,28 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                     api('/system/database',{'kind':'sqlite','path':bad}); raise AssertionError(f'越界路径被接受: {bad}')
                 except urllib.error.HTTPError as e: assert e.code==400, (bad, e.code)
             assert not (pathlib.Path(directory)/'../outside.sqlite').exists()
+            # Simulate .env write failure after preparing an existing instance-owned DB.
+            env_path = pathlib.Path(directory)/'.env'
+            env_backup = pathlib.Path(directory)/'.env-backup'
+            env_path.rename(env_backup)
+            env_path.mkdir()
+            try:
+                try:
+                    api('/system/database',{'kind':'sqlite','path':''})
+                    raise AssertionError('switch ignored .env write failure')
+                except urllib.error.HTTPError as e: assert e.code==500
+                assert curl(cred['http'])==b'titangate-fixture-response', 'failed switch must restore proxies'
+            finally:
+                env_path.rmdir()
+                env_backup.rename(env_path)
             alt=str(pathlib.Path(directory)/'alt.sqlite')
+            queued_url=f'http://127.0.0.1:{server.server_port}/before-switch'
+            subprocess.run(['curl','--silent','--max-time','5','--noproxy','','--proxy',cred['http'],queued_url],capture_output=True,check=True)
             sw=api('/system/database',{'kind':'sqlite','path':alt})
+            with sqlite3.connect(alt) as check_db:
+                assert check_db.execute('SELECT COUNT(*) FROM flows').fetchone()[0] == 0
+            with sqlite3.connect(pathlib.Path(directory)/'db/titangate.sqlite') as check_db:
+                assert check_db.execute("SELECT COUNT(*) FROM flows WHERE url=? AND state='completed'",(queued_url,)).fetchone()[0] == 1
             assert sw['database']=='sqlite', sw
             # .env 已配置管理员密码：空库沿用，不生成新密码、不回显凭据
             assert sw['bootstrap_kind']=='env' and not sw['bootstrapped'] and sw['admin_password'] is None, sw
@@ -434,7 +530,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         api('/logout',{})
         try:api('/projects');raise AssertionError('logout failed')
         except urllib.error.HTTPError as e:assert e.code==401
-        print('PASS: embedded UI, login, .env bootstrap, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, multipart/pipelined head fidelity, page title, multi-dim search (u/t/h/b/m/s + && || !), HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, online DB switch (stop proxies + bootstrap + restore), legacy v0.1 DB upgrade, CSRF and logout')
+        print('PASS: embedded UI, login, .env bootstrap, project, encrypted credentials, HTTP auth/forwarding, CONNECT, SOCKS5, capture, raw-case request head, multipart/pipelined head fidelity, page title, multi-dim search (u/t/h/b/m/s + && || !), binary fidelity, upload truncation, replay, committed WebSocket events, queue drain on delete/switch/SIGTERM, HTTPS MITM with CA import, single-port SOCKS multiplexing, stop/start, restart persistence, online DB switch (stop proxies + bootstrap + restore), legacy v0.1 DB upgrade, CSRF and logout')
     finally:
         if proc:proc.terminate();proc.wait(timeout=10)
         server.shutdown()

@@ -21,6 +21,7 @@ pub(super) async fn switch_database(
     h: HeaderMap,
     Json(input): Json<SwitchDb>,
 ) -> ApiResult {
+    let _lifecycle = a.lifecycle.lock().await;
     cookie_username(&a, &h)?;
     let selection = match input.kind.as_str() {
         "postgres" => {
@@ -58,6 +59,10 @@ pub(super) async fn switch_database(
     };
     // 停止全部代理监听与活动连接：切换期间流量会中断，前端提交前已明确提示。
     let stopped = stop_all(&a).await;
+    if let Err(e) = proxy::capture::flush(&a).await {
+        restart_stopped(&a, &stopped).await;
+        return Err(e.into());
+    }
     // 连接、迁移与校验全部在写锁外完成；此后任何失败都必须恢复代理并保留原库。
     let prepared = prepare(&a, &selection).await;
     let (new_db, boot, bootstrap_kind) = match prepared {
@@ -70,8 +75,11 @@ pub(super) async fn switch_database(
     // .env 先落盘再换库：两者任一失败都不会出现「运行库与 .env 不一致」；
     // 进程若在两步之间崩溃，重启后加载的正是已写入 .env 的目标库。
     if !a.database_locked {
-        envfile::set(&a.dir, "DATABASE_URL", &selection)
-            .map_err(|e| anyhow::anyhow!("写入 .env 失败: {e}"))?;
+        if let Err(e) = envfile::set(&a.dir, "DATABASE_URL", &selection) {
+            new_db.close().await;
+            restart_stopped(&a, &stopped).await;
+            return Err(anyhow::anyhow!("写入 .env 失败: {e}").into());
+        }
     }
     // 换库：写锁瞬时持有；旧库在锁外优雅关闭。
     let old = std::mem::replace(&mut *a.db.write().await, new_db);
@@ -185,7 +193,7 @@ async fn prepare(
     Ok((new_db, boot, bootstrap_kind))
 }
 // 停止全部项目的监听与任务，返回被停止的项目 ID（用于失败回滚时恢复）。
-pub(super) async fn stop_all(a: &Shared) -> Vec<String> {
+pub(crate) async fn stop_all(a: &Shared) -> Vec<String> {
     let mut runs = a.runs.lock().await;
     let ids: Vec<String> = runs.keys().cloned().collect();
     for (_, tasks) in runs.iter_mut() {

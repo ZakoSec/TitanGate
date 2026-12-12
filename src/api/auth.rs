@@ -28,6 +28,7 @@ pub(super) async fn health(State(a): State<Shared>, h: HeaderMap) -> ApiResult {
                 "database":backend.name(),
                 "target":display_target(&raw, &a.dir),
                 "locked":a.database_locked,
+                "capture":proxy::capture::metrics(&a).await,
             })))
         }
         Err(_) => Ok(Json(json!({"status":"ok","database":backend.name()}))),

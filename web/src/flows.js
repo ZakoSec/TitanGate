@@ -303,7 +303,7 @@ export const FlowView = {
       finally { detailLoading.value = false; }
     }
     function replayable(f) {
-      return f.state === 'completed' && !f.truncated && !['CONNECT', 'SOCKS5'].includes(f.method) && /^https?:\/\//.test(f.url);
+      return f.request_utf8 !== false && f.state === 'completed' && !f.truncated && !['CONNECT', 'SOCKS5'].includes(f.method) && /^https?:\/\//.test(f.url);
     }
     async function openReplay(f) {
       let d = detail.value && detail.value.id === f.id && detail.value.request !== undefined ? detail.value : null;
@@ -312,6 +312,7 @@ export const FlowView = {
         catch (e) { alertMsg.value = e.message; return; }
         detail.value = d;
       }
+      if (d.request_utf8 === false) { alertMsg.value = '二进制请求不能通过文本重放器重放'; return; }
       rp.value = {open: true, url: d.url || '', request: d.request || '', busy: false, error: '', result: null, sourceId: d.id};
     }
     async function sendReplay() {

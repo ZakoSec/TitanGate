@@ -96,6 +96,10 @@ pub(super) async fn flow(
         .read_body(&f)
         .await?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "正文缺失".into()))?;
+    v["request_utf8"] = std::str::from_utf8(&row.request).is_ok().into();
+    v["response_utf8"] = std::str::from_utf8(&row.response).is_ok().into();
+    v["request_base64"] = STANDARD.encode(&row.request).into();
+    v["response_base64"] = STANDARD.encode(&row.response).into();
     v["request"] = String::from_utf8_lossy(&row.request).into_owned().into();
     v["response"] = String::from_utf8_lossy(&row.response).into_owned().into();
     if !row.replay_of.is_empty() {

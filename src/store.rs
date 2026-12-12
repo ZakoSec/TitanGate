@@ -242,6 +242,8 @@ pub(super) struct FlowRow {
     pub(super) status: i64,
     pub(super) duration_ms: i64,
     pub(super) error: String,
+    pub(super) request_truncated: i64,
+    pub(super) response_truncated: i64,
     pub(super) truncated: i64,
 }
 pub(super) struct ReplayRow {
@@ -261,6 +263,8 @@ dual_row!(FlowRow {
     status: i64,
     duration_ms: i64,
     error: String,
+    request_truncated: i64,
+    response_truncated: i64,
     truncated: i64
 });
 dual_row!(ReplayRow {
@@ -315,17 +319,10 @@ impl Db {
         )
         .await
     }
-    pub(crate) async fn delete_bodies(&self, project: &str) -> Result<()> {
-        self.execute(
-            "DELETE FROM bodies WHERE flow_id IN (SELECT id FROM flows WHERE project=?)",
-            &[Val::s(project)],
-        )
-        .await
-    }
 }
 
 pub(super) fn flow_json(r: &FlowRow) -> Value {
-    json!({"state":r.state,"id":r.id,"created_at":r.created_at,"method":r.method,"url":r.url,"title":r.title,"status":r.status,"duration_ms":r.duration_ms,"error":r.error,"truncated":r.truncated!=0})
+    json!({"state":r.state,"id":r.id,"created_at":r.created_at,"method":r.method,"url":r.url,"title":r.title,"status":r.status,"duration_ms":r.duration_ms,"error":r.error,"truncated":r.truncated!=0,"request_truncated":r.request_truncated!=0,"response_truncated":r.response_truncated!=0})
 }
 
 // 数据库选择：postgres:// 走 PostgreSQL；sqlite: 走连接串；其余按 SQLite 文件路径；
@@ -517,12 +514,27 @@ const BODIES_PG: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS bodies(flow_id TEXT PRIMARY KEY,request BYTEA NOT NULL,response BYTEA NOT NULL,replay_of TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS bodies_replay ON bodies(replay_of)",
 ];
+const V6_COLUMNS: &[(&str, &str, &str, &str)] = &[
+    (
+        "flows",
+        "request_truncated",
+        "request_truncated INTEGER NOT NULL DEFAULT 0",
+        "request_truncated BIGINT NOT NULL DEFAULT 0",
+    ),
+    (
+        "flows",
+        "response_truncated",
+        "response_truncated INTEGER NOT NULL DEFAULT 0",
+        "response_truncated BIGINT NOT NULL DEFAULT 0",
+    ),
+];
 const MIGRATIONS: &[(i64, &[&str], &[&str], &[(&str, &str, &str, &str)])] = &[
     (1, SQLITE_BASELINE, PG_BASELINE, &[]),
     (2, &[], &[], V2_COLUMNS),
     (3, &[], &[], V3_COLUMNS),
     (4, &[], &[], V4_COLUMNS),
     (5, BODIES_SQLITE, BODIES_PG, &[]),
+    (6, &[], &[], V6_COLUMNS),
 ];
 
 /// v0.1 时代靠启动时 PRAGMA 补列的基线列：(表, 列, SQLite 定义, PG 定义)。

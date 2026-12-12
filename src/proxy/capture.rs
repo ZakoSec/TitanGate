@@ -17,6 +17,8 @@ pub(super) struct PendingRecord {
     request: Vec<u8>,
     response: Vec<u8>,
     truncated: bool,
+    request_truncated: bool,
+    response_truncated: bool,
     wrapped: bool,
     title: String,
     search_head: String,
@@ -39,75 +41,214 @@ pub(super) async fn save_record(
     truncated: bool,
     wrapped: bool,
 ) {
+    save_bytes_record(
+        p,
+        id,
+        state,
+        method,
+        url,
+        status,
+        elapsed,
+        error,
+        request.into_bytes(),
+        response.into_bytes(),
+        false,
+        truncated,
+        wrapped,
+    )
+    .await;
+}
+
+pub(super) async fn save_bytes_record(
+    p: &Proxy,
+    id: &str,
+    state: &str,
+    method: &str,
+    url: &str,
+    status: u16,
+    elapsed: u128,
+    error: &str,
+    request: Vec<u8>,
+    response: Vec<u8>,
+    request_truncated: bool,
+    response_truncated: bool,
+    wrapped: bool,
+) {
+    let truncated = request_truncated || response_truncated;
     let (title, search_head, search_body) = if state == "completed" {
-        derive_meta(&request, &response)
+        derive_meta(
+            &String::from_utf8_lossy(&request),
+            &String::from_utf8_lossy(&response),
+        )
     } else {
         (String::new(), String::new(), String::new())
     };
-    queue_capture(PendingRecord {
-        id: id.to_string(),
-        project: p.project.clone(),
-        state: state.to_string(),
-        method: method.to_string(),
-        url: url.to_string(),
-        status,
-        elapsed,
-        error: error.to_string(),
-        request: request.into_bytes(),
-        response: response.into_bytes(),
-        truncated,
-        wrapped,
-        title: title.clone(),
-        search_head,
-        search_body,
-        search_url: url.to_lowercase(),
-        search_title: title.to_lowercase(),
-    })
+    queue_capture(
+        &p.app,
+        PendingRecord {
+            id: id.to_string(),
+            project: p.project.clone(),
+            state: state.to_string(),
+            method: method.to_string(),
+            url: url.to_string(),
+            status,
+            elapsed,
+            error: error.to_string(),
+            request,
+            response,
+            truncated,
+            request_truncated,
+            response_truncated,
+            wrapped,
+            title: title.clone(),
+            search_head,
+            search_body,
+            search_url: url.to_lowercase(),
+            search_title: title.to_lowercase(),
+        },
+    )
     .await;
-    // 无论成功失败都广播一次事件，前端据此实时拉取。
-    let _ = p.app.hub.send((
-        p.project.clone(),
-        json!({"id":id,"created_at":now(),"method":method,"url":url,"status":status,"duration_ms":elapsed as i64,"error":error,"truncated":truncated,"state":state}),
-    ));
 }
 
 // —— 批量落库队列：内存有界队列 + 后台刷写 —— //
 // 高并发下每请求两个大事务会顶满 SQLite 单写锁：攒批后单事务写 N 条，
 // 既削峰又保证 flows+bodies 成对原子。队列满时丢最旧（保新弃旧，代理转发不受影响）。
 const QUEUE_MAX: usize = 8192;
+const QUEUE_BYTES_MAX: usize = 64 * 1024 * 1024;
+const BATCH_MAX: usize = 128;
+const BATCH_BYTES_MAX: usize = 8 * 1024 * 1024;
 const FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-// 每项目保留的最大流量条数：批量提交后按项目淘汰更旧行（flows+bodies 同事务）。
 const RETAIN_PER_PROJECT: i64 = 20_000;
 
-async fn queue_capture(rec: PendingRecord) {
-    let mut q = capture_queue().lock().await;
-    if q.len() >= QUEUE_MAX {
-        // 队列满：丢最旧腾位（旧记录本就会被保留策略淘汰）。
-        q.pop_front();
-    }
-    q.push_back(rec);
+#[derive(Default)]
+pub(crate) struct CaptureQueue {
+    records: VecDeque<PendingRecord>,
+    bytes: usize,
+    dropped: u64,
+    write_failures: u64,
 }
-
-// 后台刷写：每 FLUSH_INTERVAL 一拍，队列有多少写多少——
-// 低流量至多延迟 500ms 落库；高并发时一拍天然合并 500ms 窗口内的突发为单事务。
+impl PendingRecord {
+    fn bytes(&self) -> usize {
+        self.request.len()
+            + self.response.len()
+            + self.search_head.len()
+            + self.search_body.len()
+            + self.search_url.len()
+            + self.search_title.len()
+            + self.id.len()
+            + self.project.len()
+            + self.url.len()
+            + self.method.len()
+            + self.state.len()
+            + self.error.len()
+            + self.title.len()
+    }
+}
+impl CaptureQueue {
+    fn push(&mut self, rec: PendingRecord) {
+        self.push_with_budget(rec, QUEUE_MAX, QUEUE_BYTES_MAX);
+    }
+    fn push_with_budget(&mut self, rec: PendingRecord, max_records: usize, max_bytes: usize) {
+        let size = rec.bytes();
+        if size > max_bytes {
+            self.dropped += 1;
+            return;
+        }
+        while self.records.len() >= max_records || self.bytes + size > max_bytes {
+            if let Some(old) = self.records.pop_front() {
+                self.bytes -= old.bytes();
+                self.dropped += 1;
+            } else {
+                break;
+            }
+        }
+        self.bytes += size;
+        self.records.push_back(rec);
+    }
+}
+async fn queue_capture(app: &App, rec: PendingRecord) {
+    // Producers hold the same run lock as stop/delete/switch, so no old connection
+    // can enqueue after its project has been stopped.
+    let runs = app.runs.lock().await;
+    if runs.contains_key(&rec.project) {
+        app.capture.lock().await.push(rec);
+    }
+}
+pub(crate) async fn metrics(app: &App) -> Value {
+    let q = app.capture.lock().await;
+    json!({"pending":q.records.len(),"pending_bytes":q.bytes,
+        "dropped":q.dropped,"write_failures":q.write_failures})
+}
 pub(crate) async fn flusher(app: std::sync::Weak<App>) {
     let mut ticker = tokio::time::interval(FLUSH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        let batch: Vec<PendingRecord> = capture_queue().lock().await.drain(..).collect();
-        if batch.is_empty() {
-            continue;
-        }
-        if let Some(app) = app.upgrade() {
-            write_batch(&app, &batch).await;
+        let Some(app) = app.upgrade() else {
+            return;
+        };
+        if let Err(e) = flush(&app).await {
+            eprintln!("capture flush failed: {e:#}");
         }
     }
+}
+// Serialize background and lifecycle flushes; failed batches return to the front of the queue.
+// The queue retains its byte budget even on retry, and preserves update ordering by flow ID.
+pub(crate) async fn flush(app: &App) -> Result<()> {
+    let _flush = app.capture_flush.lock().await;
+    let mut remaining = app.capture.lock().await.records.len();
+    while remaining > 0 {
+        let batch = {
+            let mut q = app.capture.lock().await;
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            while let Some(rec) = q.records.front() {
+                if batch.len() >= remaining {
+                    break;
+                }
+                if !batch.is_empty()
+                    && (batch.len() >= BATCH_MAX || bytes + rec.bytes() > BATCH_BYTES_MAX)
+                {
+                    break;
+                }
+                let rec = q.records.pop_front().unwrap();
+                bytes += rec.bytes();
+                q.bytes -= rec.bytes();
+                batch.push(rec);
+            }
+            batch
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        remaining = remaining.saturating_sub(batch.len());
+        if let Err(e) = write_batch(app, &batch).await {
+            let mut q = app.capture.lock().await;
+            q.write_failures += 1;
+            // Keep the oldest updates first; shed newest queued records if retry would exceed budget.
+            for rec in batch.into_iter().rev() {
+                let size = rec.bytes();
+                while q.records.len() >= QUEUE_MAX || q.bytes + size > QUEUE_BYTES_MAX {
+                    if let Some(newest) = q.records.pop_back() {
+                        q.bytes -= newest.bytes();
+                        q.dropped += 1;
+                    } else {
+                        break;
+                    }
+                }
+                q.bytes += size;
+                q.records.push_front(rec);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 // 单事务写一批：bodies/flows 成对；随后对涉及项目做保留淘汰（另一事务）。
-async fn write_batch(app: &App, batch: &[PendingRecord]) {
+async fn write_batch(app: &App, batch: &[PendingRecord]) -> Result<()> {
     if batch.is_empty() {
-        return;
+        return Ok(());
     }
     let mut stmts: Vec<(String, Vec<Val>)> = Vec::with_capacity(batch.len() * 2);
     for r in batch {
@@ -116,7 +257,7 @@ async fn write_batch(app: &App, batch: &[PendingRecord]) {
             vec![Val::s(&r.id), Val::B(r.request.clone()), Val::B(r.response.clone())],
         ));
         stmts.push((
-            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body,search_url,search_title) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body,search_url=excluded.search_url,search_title=excluded.search_title".into(),
+            "INSERT INTO flows(id,project,created_at,method,url,status,duration_ms,error,truncated,state,wrapped,title,search_head,search_body,search_url,search_title,request_truncated,response_truncated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,duration_ms=excluded.duration_ms,error=excluded.error,truncated=excluded.truncated,state=excluded.state,title=excluded.title,search_head=excluded.search_head,search_body=excluded.search_body,search_url=excluded.search_url,search_title=excluded.search_title,request_truncated=excluded.request_truncated,response_truncated=excluded.response_truncated".into(),
             vec![
                 Val::s(&r.id),
                 Val::s(&r.project),
@@ -134,51 +275,48 @@ async fn write_batch(app: &App, batch: &[PendingRecord]) {
                 Val::s(&r.search_body),
                 Val::s(&r.search_url),
                 Val::s(&r.search_title),
+                Val::i(r.request_truncated as i64),
+                Val::i(r.response_truncated as i64),
             ],
         ));
     }
-    let projects: Vec<String> = batch.iter().map(|r| r.project.clone()).collect();
-    if let Err(e) = app.db.read().await.with_tx(&stmts).await {
-        eprintln!("capture batch write failed ({e}); {} 条丢弃", batch.len());
-        return;
+    let db = app.db.read().await;
+    db.with_tx(&stmts).await?;
+    // Publish only committed records, so consumers can immediately fetch them.
+    for r in batch {
+        let _ = app.hub.send((
+            r.project.clone(),
+            json!({"id":r.id,"created_at":now(),
+            "method":r.method,"url":r.url,"status":r.status,"duration_ms":r.elapsed as i64,
+            "error":r.error,"truncated":r.truncated,"state":r.state}),
+        ));
     }
-    prune_projects(app, &projects).await;
+    let projects: std::collections::HashSet<&str> =
+        batch.iter().map(|r| r.project.as_str()).collect();
+    for project in projects {
+        if let Err(e) = prune_project(&db, project, RETAIN_PER_PROJECT).await {
+            eprintln!("retention prune failed for {project}: {e:#}");
+        }
+    }
+    Ok(())
 }
 
 // 按项目保留策略淘汰：flows 超 RETAIN_PER_PROJECT 时删最旧行，bodies 随行同事务。
-async fn prune_projects(app: &App, projects: &[String]) {
-    for project in projects {
-        let excess: Vec<(String,)> = app
-            .db
-            .read()
-            .await
-            .fetch_all(
-                "SELECT id FROM flows WHERE project=? ORDER BY created_at DESC,id DESC LIMIT -1 OFFSET ?",
-                &[Val::s(project), Val::i(RETAIN_PER_PROJECT)],
-            )
-            .await
-            .unwrap_or_default();
-        if excess.is_empty() {
-            continue;
-        }
-        let mut stmts = Vec::with_capacity(excess.len() * 2);
-        for (id,) in &excess {
-            stmts.push((
-                "DELETE FROM bodies WHERE flow_id=?".to_string(),
-                vec![Val::s(id)],
-            ));
-            stmts.push(("DELETE FROM flows WHERE id=?".to_string(), vec![Val::s(id)]));
-        }
-        if let Err(e) = app.db.read().await.with_tx(&stmts).await {
-            eprintln!("retention prune failed for {project}: {e}");
-        }
+async fn prune_project(db: &Db, project: &str, retain: i64) -> Result<()> {
+    // Bound each cleanup transaction. Both dialects accept a positive LIMIT.
+    let excess: Vec<(String,)> = db.fetch_all(
+        "SELECT id FROM flows WHERE project=? ORDER BY created_at DESC,id DESC LIMIT 512 OFFSET ?",
+        &[Val::s(project), Val::i(retain)],
+    ).await?;
+    let mut stmts = Vec::with_capacity(excess.len() * 2);
+    for (id,) in excess {
+        stmts.push(("DELETE FROM bodies WHERE flow_id=?", vec![Val::s(&id)]));
+        stmts.push(("DELETE FROM flows WHERE id=?", vec![Val::s(&id)]));
     }
-}
-
-// 进程级单例（lazy）：队列与刷写信号，避免给 App 加生命周期相关的字段。
-fn capture_queue() -> &'static Mutex<VecDeque<PendingRecord>> {
-    static Q: std::sync::OnceLock<Mutex<VecDeque<PendingRecord>>> = std::sync::OnceLock::new();
-    Q.get_or_init(|| Mutex::new(VecDeque::new()))
+    if !stmts.is_empty() {
+        db.with_tx(&stmts).await?;
+    }
+    Ok(())
 }
 
 // —— 检索元数据派生：报文文本为 "…\n{头}\n\n{正文}" —— //
@@ -244,6 +382,120 @@ pub(crate) fn derive_meta(request: &str, response: &str) -> (String, String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(id: &str) -> PendingRecord {
+        PendingRecord {
+            id: id.into(),
+            project: "project".into(),
+            state: "completed".into(),
+            method: "GET".into(),
+            url: "http://fixture/".into(),
+            status: 200,
+            elapsed: 1,
+            error: String::new(),
+            request: vec![0xff],
+            response: vec![0x80],
+            truncated: false,
+            request_truncated: false,
+            response_truncated: false,
+            wrapped: false,
+            title: String::new(),
+            search_head: String::new(),
+            search_body: String::new(),
+            search_url: String::new(),
+            search_title: String::new(),
+        }
+    }
+    #[test]
+    fn queue_enforces_bytes_and_record_limits() {
+        let mut q = CaptureQueue::default();
+        let bytes = record("a").bytes();
+        for id in ["a", "b", "c"] {
+            q.push_with_budget(record(id), 10, bytes * 2);
+        }
+        assert_eq!(q.records.len(), 2);
+        assert_eq!(q.records[0].id, "b");
+        assert_eq!(q.bytes, bytes * 2);
+        assert_eq!(q.dropped, 1);
+        q.push_with_budget(record("d"), 1, bytes * 2);
+        assert_eq!(q.records.len(), 1);
+        assert_eq!(q.bytes, bytes);
+        assert_eq!(q.dropped, 3);
+        q.push_with_budget(record("oversized"), 1, 1);
+        assert_eq!(q.records[0].id, "d");
+        assert_eq!(q.dropped, 4);
+    }
+
+    #[tokio::test]
+    async fn failed_batch_retries_atomically_then_notifies_and_prunes() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("titangate-unit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("keys")).unwrap();
+        let (db, backend) = store::connect("", &dir).await.unwrap();
+        store::migrate(&db, backend).await.unwrap();
+        let app = App {
+            db: RwLock::new(db),
+            lifecycle: Mutex::new(()),
+            capture: Mutex::new(Default::default()),
+            capture_flush: Mutex::new(()),
+            db_target: std::sync::Mutex::new(String::new()),
+            database_locked: false,
+            dir: dir.clone(),
+            key: [0; 32],
+            jwt_key: [0; 32],
+            host: "127.0.0.1".into(),
+            bind: "127.0.0.1".into(),
+            runs: Mutex::new(HashMap::new()),
+            client: reqwest::Client::new(),
+            mitm: crate::mitm::load_or_create(&dir).unwrap(),
+            admin_port: 0,
+            hub: tokio::sync::broadcast::channel(16).0,
+        };
+        let mut events = app.hub.subscribe();
+        app.db
+            .read()
+            .await
+            .execute("DROP TABLE bodies", &[])
+            .await
+            .unwrap();
+        app.capture.lock().await.push(record("a"));
+        assert!(flush(&app).await.is_err());
+        assert!(
+            events.try_recv().is_err(),
+            "failed writes must not be published"
+        );
+        assert_eq!(app.capture.lock().await.write_failures, 1);
+        assert_eq!(app.capture.lock().await.records[0].id, "a");
+        app.db.read().await.execute("CREATE TABLE bodies(flow_id TEXT PRIMARY KEY,request BLOB NOT NULL,response BLOB NOT NULL,replay_of TEXT NOT NULL DEFAULT '')", &[]).await.unwrap();
+        for id in ["b", "c", "d", "e"] {
+            app.capture.lock().await.push(record(id));
+        }
+        flush(&app).await.unwrap();
+        assert_eq!(app.capture.lock().await.bytes, 0);
+        let (_, event) = events.try_recv().unwrap();
+        let db = app.db.read().await;
+        let body = db
+            .read_body(event["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.request, vec![0xff]);
+        assert_eq!(body.response, vec![0x80]);
+        prune_project(&db, "project", 2).await.unwrap();
+        let flows: (i64,) = db
+            .fetch_one("SELECT COUNT(*) FROM flows", &[])
+            .await
+            .unwrap();
+        let bodies: (i64,) = db
+            .fetch_one("SELECT COUNT(*) FROM bodies", &[])
+            .await
+            .unwrap();
+        assert_eq!((flows.0, bodies.0), (2, 2));
+        db.close().await;
+        drop(db);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn entity_decode_order() {
