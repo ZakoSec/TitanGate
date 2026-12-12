@@ -89,6 +89,8 @@ impl Mitm {
         params.not_after = now + time::Duration::days(397);
         params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        // Required by strict RFC 5280 verification (e.g. newer Python/OpenSSL).
+        params.use_authority_key_identifier_extension = true;
         let leaf_key = rcgen::KeyPair::generate()?;
         let cert = params.signed_by(&leaf_key, &self.ca, &self.key)?;
         let mut config = rustls::ServerConfig::builder()

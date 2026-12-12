@@ -477,6 +477,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         # SOCKS IP + SNI: the SNI name is deliberately unresolvable; the request must
         # still reach the selected local peer and fail on its certificate, not DNS.
         gateway_ctx=ssl.create_default_context(cafile=str(pathlib.Path(directory)/'ca.pem'))
+        gateway_ctx.verify_flags |= ssl.VERIFY_X509_STRICT
         s=gateway_ctx.wrap_socket(socks_open('127.0.0.1',tls.server_address[1]),server_hostname='socks-sni.invalid')
         s.sendall(b'GET /socks-sni HTTP/1.1\r\nHost: socks-sni.invalid\r\nConnection: close\r\n\r\n')
         assert b'502' in read_all(s)
