@@ -1,10 +1,16 @@
 # Release：打 tag 自动产出 Linux 静态二进制与 macOS arm64 原生构建，附校验和。
 # - Linux 用 musl 静态链接（zigbuild 交叉编译，不挑发行版）
-# - macOS 在 macos-14（arm64）runner 原生编译
+# - macOS 在 macos-15（arm64）runner 原生编译
 name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -22,6 +28,8 @@ jobs:
             name: titangate-linux-arm64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -46,10 +54,12 @@ jobs:
           path: dist/${{ matrix.name }}
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 构建前端
@@ -81,6 +91,7 @@ jobs:
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             dist/*
           generate_release_notes: true
