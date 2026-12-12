@@ -21,7 +21,7 @@ pub(super) async fn projects(State(a): State<Shared>, h: HeaderMap) -> ApiResult
         )
         .await?;
     let runs = a.runs.lock().await;
-    Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.id,"name":r.name,"description":r.description,"http_port":r.http_port,"socks_port":r.socks_port,"username":r.username,"host":effective_host(&a,&r.connect_host),"running":runs.contains_key(&r.id),"mitm":r.mitm!=0,"bind":effective_bind(&a,&r.bind_addr)})).collect())))
+    Ok(Json(Value::Array(rows.iter().map(|r|json!({"id":r.id,"name":r.name,"description":r.description,"http_port":r.http_port,"socks_port":r.socks_port,"username":r.username,"host":effective_host(&a,&r.connect_host),"running":runs.contains_key(&r.id),"mitm":r.mitm!=0,"bind":effective_bind(&a,&r.bind_addr),"bind_addr":r.bind_addr,"connect_host":r.connect_host})).collect())))
 }
 #[derive(Deserialize)]
 pub(super) struct NewProject {
@@ -195,7 +195,7 @@ pub(super) async fn create(
         }
     })?;
     Ok(Json(
-        json!({"id":id,"name":p.name,"description":p.description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":false,"mitm":true,"bind":effective_bind(&a,&bind)}),
+        json!({"id":id,"name":p.name,"description":p.description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":false,"mitm":true,"bind":effective_bind(&a,&bind),"bind_addr":bind,"connect_host":connect_host}),
     ))
 }
 async fn used_username_exists(db: &Db, username: &str) -> Result<bool, ApiError> {
@@ -429,7 +429,7 @@ pub(super) async fn settings(
             .map_err(|e| ApiError(StatusCode::CONFLICT, e.to_string()))?;
     }
     Ok(Json(
-        json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":running,"mitm":mitm,"bind":effective_bind(&a,&bind)}),
+        json!({"ok":true,"id":id,"name":name,"description":description,"http_port":port,"socks_port":port,"username":username,"host":effective_host(&a,&connect_host),"running":running,"mitm":mitm,"bind":effective_bind(&a,&bind),"bind_addr":bind,"connect_host":connect_host}),
     ))
 }
 // 删除项目：停止监听、清理流量记录与抓包文件。

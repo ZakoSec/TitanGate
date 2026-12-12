@@ -1,8 +1,9 @@
-import {createApp, ref, onMounted} from 'vue/dist/vue.esm-bundler.js';
+import {createApp, ref, onMounted, onUnmounted} from 'vue/dist/vue.esm-bundler.js';
 import './style.css';
 import {api} from './api.js';
 import {FlowView} from './flows.js';
 import {copyText} from './util.js';
+import {projectForm, projectPayload} from './project-config.js';
 
 createApp({
   components: {FlowView},
@@ -15,7 +16,8 @@ createApp({
     const form = ref({name: '', description: '', port: '', bind: '', connectHost: '', username: '', password: ''}), formErr = ref('');
     const del = ref({open: false, project: null, busy: false});
     const sideMini = ref(localStorage.getItem('tg-side') === '1');
-    const toggling = ref(false);
+    const toggling = ref(false), mitmBusy = ref(false);
+    let resumeProjectId = null;
     const ca = ref({open: false, data: null, busy: false});
 
     function notify(msg, kind = 'ok') {
@@ -25,7 +27,9 @@ createApp({
     }
     async function loadProjects() {
       projects.value = await api('/projects');
-      if (selected.value) selected.value = projects.value.find(p => p.id === selected.value.id) || null;
+      const id = selected.value?.id || resumeProjectId;
+      selected.value = id ? projects.value.find(p => p.id === id) || null : null;
+      resumeProjectId = null;
     }
     async function signin() {
       loginErr.value = '';
@@ -43,7 +47,7 @@ createApp({
       projModal.value = {open: true, mode: 'create', id: '', busy: false};
     }
     function startEdit(p) {
-      form.value = {name: p.name, description: p.description || '', port: String(p.http_port), bind: '', connectHost: p.host || '', username: p.username, password: ''};
+      form.value = projectForm(p);
       formErr.value = '';
       projModal.value = {open: true, mode: 'edit', id: p.id, busy: false};
     }
@@ -52,6 +56,9 @@ createApp({
       if (!form.value.name.trim()) { formErr.value = '请输入项目名称'; return; }
       m.busy = true;
       formErr.value = '';
+      if (m.mode === 'edit' && !form.value.port.trim()) {
+        formErr.value = '请填写代理端口'; m.busy = false; return;
+      }
       const port = Number(form.value.port);
       if (form.value.port.trim() && (!Number.isInteger(port) || port < 1 || port > 65535)) {
         formErr.value = '端口需为 1-65535 的数字';
@@ -61,13 +68,7 @@ createApp({
       try {
         if (m.mode === 'create') {
           const p = await api('/projects', {method: 'POST', body: JSON.stringify({
-            name: form.value.name,
-            description: form.value.description,
-            ...(form.value.port.trim() ? {port} : {}),
-            ...(form.value.bind.trim() ? {bind: form.value.bind.trim()} : {}),
-            connectHost: form.value.connectHost.trim(),
-            ...(form.value.username.trim() ? {username: form.value.username.trim()} : {}),
-            ...(form.value.password ? {password: form.value.password} : {}),
+            ...projectPayload(form.value),
           })});
           await loadProjects();
           selected.value = p;
@@ -75,13 +76,7 @@ createApp({
         } else {
           // 编辑：密码留空表示不修改，监听地址留空表示跟随全局，其余字段原样提交
           await api('/projects/' + m.id + '/settings', {method: 'POST', body: JSON.stringify({
-            name: form.value.name,
-            description: form.value.description,
-            port,
-            bind: form.value.bind.trim(),
-            connectHost: form.value.connectHost.trim(),
-            username: form.value.username.trim(),
-            ...(form.value.password ? {password: form.value.password} : {}),
+            ...projectPayload(form.value),
           })});
           await loadProjects();
           notify('项目已更新');
@@ -120,15 +115,16 @@ createApp({
     }
     async function setMitm(on) {
       const id = selected.value && selected.value.id;
-      if (!id) return;
+      if (!id || mitmBusy.value) return;
+      mitmBusy.value = true;
       try {
         await api('/projects/' + id + '/settings', {method: 'POST', body: JSON.stringify({mitm: on})});
         await loadProjects();
         notify(on ? 'HTTPS 解密已开启，请确认客户端已导入 CA 证书' : 'HTTPS 解密已关闭，恢复 CONNECT 隧道');
       } catch (e) {
-        await loadProjects();
+        await loadProjects().catch(() => {});
         notify(e.message, 'err');
-      }
+      } finally { mitmBusy.value = false; }
     }
     async function openCa() {
       ca.value.open = true;
@@ -193,10 +189,25 @@ createApp({
     function copyFp() {
       copyText(ca.value.data.fingerprint, () => notify('指纹已复制'), () => notify('浏览器不允许自动复制', 'err'));
     }
+    function sessionExpired() {
+      if (!user.value) return;
+      resumeProjectId = selected.value?.id || null;
+      login.value.username = user.value.username || login.value.username;
+      login.value.password = '';
+      user.value = null;
+      selected.value = null;
+      projects.value = [];
+      projModal.value.open = del.value.open = ca.value.open = dbModal.value.open = false;
+      ca.value.data = null;
+      dbModal.value.info = dbModal.value.result = null;
+      loginErr.value = '登录已失效，请重新登录';
+    }
     async function logout() {
       try { await api('/logout', {method: 'POST'}); } catch { /* 会话可能已失效 */ }
       user.value = null;
       selected.value = null;
+      projects.value = [];
+      resumeProjectId = null;
     }
     function onKey(e) {
       if (e.key === 'Escape') {
@@ -208,14 +219,20 @@ createApp({
     }
     onMounted(() => {
       window.addEventListener('keydown', onKey);
+      window.addEventListener('tg-session-expired', sessionExpired);
       (async () => {
         try { user.value = await api('/me'); await loadProjects(); }
         catch { user.value = null; }
       })();
     });
+    onUnmounted(() => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('tg-session-expired', sessionExpired);
+      clearTimeout(toastTimer);
+    });
     return {
       user, projects, selected, toast, login, loginBusy, loginErr,
-      projModal, form, formErr, del, sideMini, toggling, ca, dbModal, dbForm,
+      projModal, form, formErr, del, sideMini, toggling, mitmBusy, ca, dbModal, dbForm,
       notify, signin, openCreate, startEdit, submitProject, askDelete, confirmDelete, toggleSide,
       toggleRun, setMitm, openCa, downloadCa, copyFp, openDb, submitDbSwitch, afterDbSwitch, copyDbCreds,
       logout, open: p => (selected.value = p),
@@ -276,7 +293,7 @@ createApp({
         <div class="side-foot">本地管理 · SQLite 单文件存储</div>
       </aside>
       <main class="content">
-        <FlowView v-if="selected" :key="selected.id" :project="selected" :notify="notify" @toggle-run="toggleRun" @set-mitm="setMitm"></FlowView>
+        <FlowView v-if="selected" :key="selected.id" :project="selected" :notify="notify" :mitm-busy="mitmBusy" :run-busy="toggling" @toggle-run="toggleRun" @set-mitm="setMitm"></FlowView>
         <div v-else class="placeholder">
           <div class="ph-glyph">◈</div>
           <h2>让测试流量有迹可循</h2>

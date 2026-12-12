@@ -425,3 +425,7 @@ body.dragging-ew, body.dragging-ew * { cursor: row-resize !important; user-selec
   .tagline { display: none; }
   .tb-right { margin-left: 0; }
 }
+
+.pkt-act { background: transparent; font-family: inherit; }
+.pkt-act:disabled { opacity: .45; cursor: not-allowed; }
+.ph-actions .switch:has(input:disabled) { opacity: .6; cursor: wait; }

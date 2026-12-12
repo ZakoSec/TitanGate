@@ -25,6 +25,13 @@ jobs:
         run: cargo check --locked
       - name: 单元测试
         run: cargo test --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: 前端回归测试
+        run: npm --prefix web test
       - name: 构建前端
         run: |
           cd web && npm ci && npm run build && cd ..

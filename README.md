@@ -68,11 +68,16 @@ HTTPS 解密默认开启（新项目自动开启，可在项目页头开关）�
 
 HTTP 与重放响应正文按原始字节保存，详情 API 的 `request_base64` / `response_base64` 提供无损报文数据，`request` / `response` 仍供文本预览；报文头经过认证头移除、换行规范化或重建，不承诺线上的完整原始报文。`request_truncated` / `response_truncated` 分别标明双向保存上限截断，`truncated` 表示任一方向截断。非 UTF-8 请求会被文本重放器拒绝，避免将预览中的替换字符发送到目标。升级会自动添加第 6 版迁移；旧版已损失的二进制字节无法恢复，旧记录也无法补推双向截断标记。
 
+前端编辑项目时保留监听地址和接入地址的项目级配置，留空继续跟随全局；暂停刷新仅影响列表，后台继续采集，恢复时立即加载最新数据。详情切换/关闭会取消旧请求，截断与非 UTF-8 提示按请求/响应分别展示。cURL 导出仅支持已完成且请求完整的文本 HTTP 流量，自动移除长度、逐跳及代理认证头。登录失效后返回登录页，重新登录会尝试恢复原先选中的项目。
+
 用户管理与多人协作暂缓（需要时另行立项）。强制首次改密、凭据重置、PostgreSQL 流量索引时间分区、Docker 服务配置尚待实现。
 
 ## 验证
 
 ```sh
+npm --prefix web test
+# 可选：构建前端后运行无头 Chrome 回归（测试使用隔离的本地 API 夹具）
+# CHROME_BIN=/path/to/chrome npm --prefix web run test:browser
 cargo fmt --check
 cargo check --locked
 python3 tests/smoke.py

@@ -58,19 +58,39 @@ export function copyText(text, ok, fail) {
     navigator.clipboard.writeText(text).then(() => ok && ok(), legacy);
   } else legacy();
 }
+export function curlUnavailable(flow) {
+  if (!flow || flow.request === undefined) return '请等待请求报文加载完成';
+  if (!/^https?:\/\//.test(flow.url || '') || ['CONNECT', 'SOCKS5'].includes(flow.method)) return '隧道记录不能导出 cURL';
+  if (flow.state !== 'completed') return '请求尚未完成';
+  if (flow.request_truncated || (flow.truncated && !flow.response_truncated)) return '请求正文已截断，无法导出完整 cURL';
+  if (flow.request_utf8 === false || flow.request.includes('\0')) return '二进制请求不支持文本 cURL 导出';
+  return '';
+}
 export function toCurl(url, raw) {
+  if (raw.includes('\0')) throw new Error('二进制请求不支持文本 cURL 导出');
   const i = raw.search(/\r?\n\r?\n/);
   const head = (i >= 0 ? raw.slice(0, i) : raw).split(/\r?\n/);
   const body = i >= 0 ? raw.slice(i).replace(/^\r?\n\r?\n/, '') : '';
   const verb = ((head[0] || '').trim().split(/\s+/)[0]) || 'GET';
   const target = url || (head[0] || '').trim().split(/\s+/)[1] || '';
   const q = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
-  const lines = ['curl -i -X ' + verb + ' ' + q(target)];
-  for (const line of head.slice(1)) {
-    const m = line.match(/^([^\s:]+):\s?(.*)$/);
-    if (m) lines.push('  -H ' + q(m[1] + ': ' + m[2]));
+  const headers = head.slice(1).map(line => line.match(/^([^\s:]+):\s?(.*)$/)).filter(Boolean);
+  const omit = new Set(['host', 'content-length', 'connection', 'proxy-connection',
+    'proxy-authorization', 'proxy-authenticate', 'keep-alive', 'transfer-encoding',
+    'te', 'trailer', 'upgrade']);
+  for (const [, name, value] of headers) {
+    if (name.toLowerCase() === 'connection') {
+      for (const token of value.split(',')) omit.add(token.trim().toLowerCase());
+    }
   }
-  if (body) lines.push('  --data-raw ' + q(body));
+  const lines = ['curl -i -X ' + q(verb) + ' ' + q(target)];
+  for (const [, name, value] of headers) {
+    if (!omit.has(name.toLowerCase())) lines.push('  -H ' + q(name + ': ' + value));
+  }
+  if (body) {
+    if (!headers.some(([, name]) => name.toLowerCase() === 'content-type')) lines.push("  -H 'Content-Type:'");
+    lines.push('  --data-binary ' + q(body));
+  }
   return lines.join(' \\\n');
 }
 const p2 = n => String(n).padStart(2, '0');

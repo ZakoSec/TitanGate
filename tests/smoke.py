@@ -145,7 +145,7 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
         chc2=api(f'/projects/{chost["id"]}/credentials',{})
         assert '@pve.lan.example:18224' in chc2['http'], chc2['http']
         lst=next(p for p in api('/projects') if p['id']==chost['id'])
-        assert lst['host']=='pve.lan.example', lst
+        assert lst['host']=='pve.lan.example' and lst['connect_host']=='pve.lan.example', lst
         try:
             api('/projects',{'name':'BadHost','connect_host':'bad host!'}); raise AssertionError('bad connect_host accepted')
         except urllib.error.HTTPError as e: assert e.code==400
@@ -273,12 +273,14 @@ with tempfile.TemporaryDirectory(prefix='titangate-smoke-') as directory:
                 assert check_db.execute('SELECT COUNT(*) FROM flows WHERE project=?',(dp,)).fetchone()[0] == 0
                 assert check_db.execute('SELECT COUNT(*) FROM bodies WHERE flow_id NOT IN (SELECT id FROM flows)').fetchone()[0] == 0
         # 编辑：运行中改名/换端口/换账密/换监听地址，监听自动重启到新端口
+        assert custom['bind_addr'] is None and custom['connect_host'] is None, custom
         assert custom['bind']=='0.0.0.0', custom  # 默认监听 0.0.0.0
         try:
             api('/projects',{'name':'Bad bind','bind':'not-an-ip'}); raise AssertionError('bad bind accepted')
         except urllib.error.HTTPError as e: assert e.code==400
         api(f'/projects/{custom["id"]}/settings',{'name':'Custom2','port':18223,'username':'smoke_user2','password':'smoke-Pass-10','mitm':False,'bind':'127.0.0.1'})
         edited=next(p for p in api('/projects') if p['id']==custom['id'])
+        assert edited['bind_addr']=='127.0.0.1' and edited['connect_host'] is None, edited
         assert edited['name']=='Custom2' and edited['http_port']==18223 and edited['username']=='smoke_user2' and not edited['mitm'] and edited['bind']=='127.0.0.1', edited
         c2=api(f'/projects/{custom["id"]}/credentials',{})
         assert ':18223' in c2['http'] and 'smoke_user2:P' not in c2['http'] and 'smoke_user2' in c2['http'], c2

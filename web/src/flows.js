@@ -1,9 +1,10 @@
 import {ref, computed, watch, onMounted, onUnmounted} from 'vue';
 import {api} from './api.js';
-import {fmtPacket, mcls, scls, STATE_TXT, copyText, toCurl, fmtTime, fmtDate, hostOf, pathOf, parseCred} from './util.js';
+import {latestRequest} from './latest-request.js';
+import {fmtPacket, mcls, scls, STATE_TXT, copyText, toCurl, curlUnavailable, fmtTime, fmtDate, hostOf, pathOf, parseCred} from './util.js';
 
 export const FlowView = {
-  props: {project: Object, notify: Function},
+  props: {project: Object, notify: Function, mitmBusy: Boolean, runBusy: Boolean},
   emits: ['toggle-run', 'set-mitm'],
   template: `
 <div class="flow-view">
@@ -18,12 +19,12 @@ export const FlowView = {
       </div>
       <div class="ph-actions">
         <label class="switch" :class="{on: project.mitm}" title="解密 HTTPS 需要客户端先导入并信任网关根证书（右上角「CA 证书」）">
-          <input type="checkbox" :checked="project.mitm" @change="$emit('set-mitm', $event.target.checked)">
+          <input type="checkbox" :checked="project.mitm" :disabled="mitmBusy" @change="$emit('set-mitm', $event.target.checked)">
           <span class="sw-track"><span class="sw-dot"></span></span>
-          <span class="sw-text">HTTPS 解密</span>
+          <span class="sw-text">{{mitmBusy ? '保存中…' : 'HTTPS 解密'}}</span>
         </label>
         <button class="btn" @click="openConn">⛓ 连接配置</button>
-        <button class="btn" :class="project.running ? 'danger' : 'acc'" @click="$emit('toggle-run')">{{project.running ? '■ 停止代理' : '▶ 启动代理'}}</button>
+        <button class="btn" :class="project.running ? 'danger' : 'acc'" :disabled="runBusy" @click="$emit('toggle-run')">{{project.running ? '■ 停止代理' : '▶ 启动代理'}}</button>
       </div>
     </div>
     <div class="toolbar">
@@ -55,12 +56,14 @@ export const FlowView = {
         <span class="chip c-blue">进行中 <b>{{stats.active}}</b></span>
         <span class="chip c-red">异常 <b>{{stats.errors}}</b></span>
         <span class="tb-sep"></span>
-        <button class="btn sm" :class="auto ? 'acc-o' : 'ghost'" @click="auto = !auto">{{auto ? '⏸ 暂停捕获' : '▶ 恢复捕获'}}</button>
+        <button class="btn sm" :class="auto ? 'acc-o' : 'ghost'" @click="toggleAuto" title="仅暂停列表刷新，后台继续采集">{{auto ? '⏸ 暂停刷新' : '▶ 恢复刷新'}}</button>
         <button class="btn sm ghost" @click="backLatest" title="载入最新数据">⟳ 刷新</button>
       </div>
     </div>
   </div>
 
+  <div v-if="listError" class="alert err">⚠ {{listError}}<button class="alert-x" @click="listError = ''">✕</button></div>
+  <div v-if="!auto" class="note">列表刷新已暂停，后台仍在采集流量。</div>
   <div v-if="alertMsg" class="alert err">⚠ {{alertMsg}}<button class="alert-x" @click="alertMsg = ''">✕</button></div>
 
   <div class="flow-split" :class="{sel: !!detail}">
@@ -116,11 +119,13 @@ export const FlowView = {
           <button class="btn sm" :class="{on: view === 'pkt'}" @click="view = 'pkt'">流量报文</button>
           <button class="btn sm" :class="{on: view === 'info'}" @click="view = 'info'">概览</button>
           <button class="btn sm acc-o" :disabled="!replayable(detail) || detailLoading" @click="openReplay(detail)">↻ 重放</button>
-          <button class="btn sm ghost" @click="copyIt(toCurl(detail.url, detail.request || ''), 'cURL 已复制')">cURL</button>
-          <button class="btn sm ghost" @click="detail = null">✕</button>
+          <button class="btn sm ghost" :disabled="detailLoading || !!curlUnavailable(detail)" :title="curlUnavailable(detail) || '复制可执行的 cURL 命令'" @click="copyCurl">cURL</button>
+          <button class="btn sm ghost" @click="closeDetail">✕</button>
         </div>
       </div>
       <div v-if="detail.error" class="d-err mono" :title="detail.error">⚠ {{detail.error}}</div>
+      <div v-if="detailLoading" class="note" role="status">正在加载报文…</div>
+      <div v-if="detail.truncated && !detail.request_truncated && !detail.response_truncated" class="note">旧版记录存在截断，无法确定截断方向。</div>
       <div class="d-body">
         <div v-if="view === 'info'" class="d-info">
           <div class="di-row"><span>时间</span><b>{{fmtDate(detail.created_at)}}</b></div>
@@ -137,18 +142,21 @@ export const FlowView = {
           <div class="pkt-sec" :style="{flexBasis: pktRatio + '%'}">
             <div class="pkt-sec-head">
               <span class="pkt-title">请求报文</span>
-              <span class="pkt-act" @click="copyIt(detail.request, '请求报文已复制')">复制</span>
+              <span v-if="detail.request_truncated" class="d-trunc">请求正文已截断，仅保留前 1 MiB</span>
+              <span v-if="detail.request_utf8 === false" class="d-trunc">非 UTF-8，当前为文本预览</span>
+              <button class="pkt-act" :disabled="detailLoading || detail.request === undefined" @click="copyIt(detail.request, '请求报文预览已复制')">复制</button>
             </div>
-            <pre v-html="fmtPacket(detail.request)"></pre>
+            <pre v-html="requestHtml"></pre>
           </div>
           <div class="pkt-grip" @pointerdown="gripStart" title="拖动调整请求/响应报文高度"><span></span></div>
           <div class="pkt-sec">
             <div class="pkt-sec-head">
               <span class="pkt-title">响应报文</span>
-              <span v-if="detail.truncated" class="d-trunc">正文已截断，仅保留前 1 MiB</span>
-              <span class="pkt-act" @click="copyIt(detail.response, '响应报文已复制')">复制</span>
+              <span v-if="detail.response_truncated" class="d-trunc">响应正文已截断，仅保留前 1 MiB</span>
+              <span v-if="detail.response_utf8 === false" class="d-trunc">非 UTF-8，当前为文本预览</span>
+              <button class="pkt-act" :disabled="detailLoading || detail.response === undefined" @click="copyIt(detail.response, '响应报文预览已复制')">复制</button>
             </div>
-            <pre v-html="fmtPacket(detail.response)"></pre>
+            <pre v-html="responseHtml"></pre>
           </div>
         </div>
         </template>
@@ -211,10 +219,13 @@ export const FlowView = {
     const page = ref(1), limit = ref(50);
     const pages = computed(() => Math.max(1, Math.ceil(total.value / limit.value)));
     const q = ref(''), fMethod = ref(''), fStatus = ref(''), fState = ref('');
-    const auto = ref(true), loading = ref(false), alertMsg = ref('');
-    let snap = null, reqId = 0, debounce = null;
+    const auto = ref(true), loading = ref(false), alertMsg = ref(''), listError = ref('');
+    let snap = null, debounce = null;
+    const listRequests = latestRequest(), detailRequests = latestRequest();
 
     const detail = ref(null), detailLoading = ref(false);
+    const requestHtml = computed(() => fmtPacket(detail.value?.request));
+    const responseHtml = computed(() => fmtPacket(detail.value?.response));
     // 报文分区拖拽：请求区占比（%），持久化到 localStorage
     const pktSplitEl = ref(null);
     const pktRatio = ref(Number(localStorage.getItem('tg-pkt-ratio')) || 50);
@@ -256,31 +267,65 @@ export const FlowView = {
       return p.toString();
     }
     async function load() {
-      const my = ++reqId;
+      const request = listRequests.start();
       loading.value = true;
       try {
-        const res = await api('/projects/' + props.project.id + '/history?' + params());
-        if (my !== reqId) return;
+        const res = await api('/projects/' + props.project.id + '/history?' + params(), {signal: request.signal});
+        if (!request.isCurrent()) return;
         items.value = res.items;
         total.value = res.total;
         stats.value = res.stats;
         snap = res.snapshot;
-        alertMsg.value = '';
+        listError.value = '';
         syncDetail();
       } catch (e) {
-        if (my === reqId) alertMsg.value = e.message;
+        if (request.isCurrent() && e.name !== 'AbortError') listError.value = e.message;
       } finally {
-        if (my === reqId) loading.value = false;
+        if (request.isCurrent()) loading.value = false;
       }
     }
-    // 列表刷新后，若选中行的状态/状态码有变化（如进行中→已结束），静默补拉详情。
     function syncDetail() {
-      if (!detail.value || rp.value.open) return;
+      if (!detail.value || rp.value.open || detailLoading.value) return;
       const row = items.value.find(f => f.id === detail.value.id);
       if (!row || (row.state === detail.value.state && row.status === detail.value.status)) return;
-      api('/projects/' + props.project.id + '/flows/' + row.id)
-        .then(d => { if (detail.value && detail.value.id === d.id) detail.value = d; })
-        .catch(() => {});
+      readDetail(row, false);
+    }
+    async function readDetail(f, select) {
+      const request = detailRequests.start();
+      if (select) { detail.value = {...f}; view.value = 'pkt'; }
+      detailLoading.value = true;
+      try {
+        const result = await api('/projects/' + props.project.id + '/flows/' + f.id, {signal: request.signal});
+        if (!request.isCurrent() || detail.value?.id !== f.id) return null;
+        detail.value = result;
+        return result;
+      } catch (e) {
+        if (request.isCurrent() && e.name !== 'AbortError') alertMsg.value = e.message;
+        return null;
+      } finally {
+        if (request.isCurrent()) detailLoading.value = false;
+      }
+    }
+    function closeDetail() {
+      detailRequests.cancel();
+      detail.value = null;
+      detailLoading.value = false;
+    }
+    function copyCurl() {
+      const reason = curlUnavailable(detail.value);
+      if (reason) { alertMsg.value = reason; return; }
+      try { copyIt(toCurl(detail.value.url, detail.value.request), 'cURL 已复制'); }
+      catch (e) { alertMsg.value = e.message; }
+    }
+    function toggleAuto() {
+      auto.value = !auto.value;
+      if (auto.value) backLatest();
+      else {
+        clearTimeout(pendingLoad);
+        pendingLoad = null;
+        listRequests.cancel();
+        loading.value = false;
+      }
     }
     function apply() {
       clearTimeout(debounce);
@@ -294,29 +339,23 @@ export const FlowView = {
 
     watch(q, () => { clearTimeout(debounce); debounce = setTimeout(apply, 350); });
 
-    async function show(f) {
-      detail.value = {...f};
-      view.value = 'pkt';
-      detailLoading.value = true;
-      try { detail.value = await api('/projects/' + props.project.id + '/flows/' + f.id); }
-      catch (e) { alertMsg.value = e.message; }
-      finally { detailLoading.value = false; }
+    function show(f) {
+      alertMsg.value = '';
+      return readDetail(f, true);
     }
     function replayable(f) {
       return f.request_utf8 !== false && f.state === 'completed' && !f.truncated && !['CONNECT', 'SOCKS5'].includes(f.method) && /^https?:\/\//.test(f.url);
     }
     async function openReplay(f) {
       let d = detail.value && detail.value.id === f.id && detail.value.request !== undefined ? detail.value : null;
-      if (!d) {
-        try { d = await api('/projects/' + props.project.id + '/flows/' + f.id); }
-        catch (e) { alertMsg.value = e.message; return; }
-        detail.value = d;
-      }
-      if (d.request_utf8 === false) { alertMsg.value = '二进制请求不能通过文本重放器重放'; return; }
+      if (!d) d = await readDetail(f, true);
+      if (!d || detail.value?.id !== d.id) return;
+      if (!replayable(d)) { alertMsg.value = '仅支持重放已完成、完整保存的 UTF-8 HTTP 请求'; return; }
       rp.value = {open: true, url: d.url || '', request: d.request || '', busy: false, error: '', result: null, sourceId: d.id};
     }
     async function sendReplay() {
       const r = rp.value;
+      if (r.busy) return;
       if (!/^https?:\/\/.+/.test(r.url.trim())) { r.error = '目标 URL 需以 http:// 或 https:// 开头'; return; }
       r.busy = true;
       r.error = '';
@@ -334,6 +373,7 @@ export const FlowView = {
       conn.value.open = true;
       conn.value.showPw = false;
       conn.value.busy = true;
+      conn.value.data = null;
       try { conn.value.data = await api('/projects/' + props.project.id + '/credentials', {method: 'POST'}); }
       catch (e) { conn.value.open = false; props.notify && props.notify(e.message, 'err'); }
       finally { conn.value.busy = false; }
@@ -354,7 +394,12 @@ export const FlowView = {
     function scheduleLoad() {
       // 请求在飞也不丢事件：250ms 后再拉，reqId 保护下并发安全。
       if (pendingLoad) return;
-      pendingLoad = setTimeout(() => { pendingLoad = null; load(); }, 250);
+      pendingLoad = setTimeout(() => {
+        pendingLoad = null;
+        if (!wantLive()) return;
+        if (loading.value) { scheduleLoad(); return; }
+        load();
+      }, 250);
     }
     function connectWs() {
       if (!wsAlive) return;
@@ -392,6 +437,8 @@ export const FlowView = {
       document.addEventListener('visibilitychange', onVisibility);
     });
     onUnmounted(() => {
+      listRequests.cancel();
+      detailRequests.cancel();
       wsAlive = false;
       if (ws) { ws.onclose = null; ws.close(); ws = null; }
       clearInterval(pollTimer);
@@ -403,10 +450,10 @@ export const FlowView = {
     });
     return {
       live,
-      items, total, stats, page, pages, limit, q, fMethod, fStatus, fState, auto, loading, alertMsg, hasFilter,
-      detail, detailLoading, view, pktSplitEl, pktRatio, gripStart, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
+      items, total, stats, page, pages, limit, q, fMethod, fStatus, fState, auto, loading, alertMsg, listError, hasFilter,
+      detail, detailLoading, requestHtml, responseHtml, view, pktSplitEl, pktRatio, gripStart, conn, rp, httpBase: computed(() => httpC.value.base), socksBase: computed(() => socksC.value.base),
       credUser: computed(() => httpC.value.user), credPass: computed(() => httpC.value.pass),
-      load, apply, go, backLatest, clearFilters, show, replayable, openReplay, sendReplay, openConn, copyIt,
+      load, apply, go, backLatest, toggleAuto, clearFilters, show, closeDetail, copyCurl, curlUnavailable, replayable, openReplay, sendReplay, openConn, copyIt,
       fmtPacket, mcls, scls, STATE_TXT, toCurl, fmtTime, fmtDate, hostOf, pathOf,
     };
   },
