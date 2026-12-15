@@ -73,7 +73,6 @@ jobs:
             python -m zipfile -e "dist/$ASSET.zip" unpacked
           else
             program=titangate
-            cp "$binary" "dist/$ASSET"
             COPYFILE_DISABLE=1 tar -czf "dist/$ASSET.tar.gz" LICENSE NOTICE -C "target/$TARGET/release" "$program"
             tar -xzf "dist/$ASSET.tar.gz" -C unpacked
           fi
@@ -101,21 +100,29 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: 收集许可证与声明
-        run: |
-          cp LICENSE NOTICE dist/
-      - name: 校验全部发行附件
+      - name: 校验发行包并生成下载摘要
         working-directory: dist
         run: |
-          for asset in titangate-linux-amd64 titangate-linux-arm64 titangate-macos-arm64; do
-            test -s "$asset" && test -s "$asset.tar.gz" || exit 1
+          packages=(titangate-linux-amd64.tar.gz titangate-linux-arm64.tar.gz titangate-macos-arm64.tar.gz titangate-windows-amd64.zip)
+          for package in "${packages[@]}"; do
+            test -s "$package"
           done
-          test -s titangate-windows-amd64.zip
-          sha256sum * > SHA256SUMS
-          sha256sum --check SHA256SUMS
+          sha256sum "${packages[@]}" > "$RUNNER_TEMP/SHA256SUMS"
+          sha256sum --check "$RUNNER_TEMP/SHA256SUMS"
+          {
+            echo '### SHA-256'
+            echo
+            echo '```text'
+            cat "$RUNNER_TEMP/SHA256SUMS"
+            echo '```'
+          } > "$RUNNER_TEMP/release-notes.md"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
+          name: TitanGate ${{ inputs.tag || github.ref_name }}
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
-            dist/*
+            dist/*.tar.gz
+            dist/*.zip
+          fail_on_unmatched_files: true
           generate_release_notes: true

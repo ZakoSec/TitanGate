@@ -23,7 +23,7 @@ Rust + Vue 3 构建的安全测试流量代理网关。按项目管理代理入�
 
 ## 快速开始
 
-从 [Releases](https://github.com/ZakoSec/TitanGate/releases) 下载对应平台文件，校验和见同版本 `SHA256SUMS`。
+从 [Releases](https://github.com/ZakoSec/TitanGate/releases) 下载对应平台文件，SHA-256 校验和见对应版本的发行说明。
 
 | 平台 | 文件 |
 | --- | --- |
@@ -46,8 +46,6 @@ Linux 和 macOS 使用对应平台的包名，以下以 Linux x86_64 为例：
 tar -xzf titangate-linux-amd64.tar.gz
 ./titangate --data-dir ./titangate-data --proxy-bind 127.0.0.1
 ```
-
-过渡版本也提供原文件名的 Linux 和 macOS 可执行文件，已有下载脚本可继续使用。
 
 1. 打开 **http://127.0.0.1:1488**，使用 `titangate-data/.env` 中的管理员凭据登录。
 2. 新建并启动项目，在「连接配置」中复制代理 URL。
