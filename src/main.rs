@@ -12,6 +12,7 @@ use clap::Parser;
 use proxy::start_proxy;
 use rust_embed::RustEmbed;
 #[derive(Parser)]
+#[command(version)]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:1488")]
     listen: String,

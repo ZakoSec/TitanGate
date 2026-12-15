@@ -1,6 +1,3 @@
-# Release：打 tag 自动产出 Linux 静态二进制与 macOS arm64 原生构建，附校验和。
-# - Linux 用 musl 静态链接（zigbuild 交叉编译，不挑发行版）
-# - macOS 在 macos-15（arm64）runner 原生编译
 name: release
 on:
   push:
@@ -16,16 +13,31 @@ permissions:
   contents: write
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     strategy:
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
-            name: titangate-linux-amd64
-          - target: aarch64-unknown-linux-musl
-            name: titangate-linux-arm64
+          - name: titangate-linux-amd64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - name: titangate-linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - name: titangate-macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - name: titangate-windows-amd64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    env:
+      ASSET: ${{ matrix.name }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,50 +46,52 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 构建内嵌前端
+        run: npm --prefix web ci && npm --prefix web run build
       - uses: goto-bus-stop/setup-zig@v2
+        if: runner.os == 'Linux'
         with:
           version: 0.13.0
-      - name: 安装 cargo-zigbuild
-        run: pip install cargo-zigbuild
-      - name: 构建前端
-        run: cd web && npm ci && npm run build
-      - name: 交叉编译
-        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
-      - name: 收集产物
+      - name: 编译 Linux 静态程序
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/titangate dist/${{ matrix.name }}
-          chmod +x dist/${{ matrix.name }}
+          pipx install cargo-zigbuild
+          cargo zigbuild --release --locked --target "$TARGET"
+      - name: 原生编译
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked --target "$TARGET"
+      - name: 制作并解包检查发行包
+        run: |
+          mkdir dist unpacked
+          binary="target/$TARGET/release/titangate"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            program=titangate.exe
+            python -m zipfile -c "dist/$ASSET.zip" "$binary.exe" LICENSE NOTICE
+            python -m zipfile -e "dist/$ASSET.zip" unpacked
+          else
+            program=titangate
+            cp "$binary" "dist/$ASSET"
+            COPYFILE_DISABLE=1 tar -czf "dist/$ASSET.tar.gz" LICENSE NOTICE -C "target/$TARGET/release" "$program"
+            tar -xzf "dist/$ASSET.tar.gz" -C unpacked
+          fi
+          ls -l unpacked
+          diff <(printf '%s\n' LICENSE NOTICE "$program" | sort) <(cd unpacked && find . -mindepth 1 | cut -c3- | sort)
+          cmp LICENSE unpacked/LICENSE
+          cmp NOTICE unpacked/NOTICE
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version' | tr -d '\r')
+          actual=$(./unpacked/"$program" --version | tr -d '\r')
+          test "$actual" = "titangate $version"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: dist/${{ matrix.name }}
-
-  macos:
-    runs-on: macos-15
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: 构建前端
-        run: cd web && npm ci && npm run build
-      - name: 原生编译
-        run: cargo build --release --locked
-      - name: 收集产物
-        run: |
-          mkdir -p dist
-          cp target/release/titangate dist/titangate-macos-arm64
-          chmod +x dist/titangate-macos-arm64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: titangate-macos-arm64
-          path: dist/titangate-macos-arm64
+          path: dist/*
+          if-no-files-found: error
 
   release:
-    needs: [linux, macos]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -89,16 +103,16 @@ jobs:
           merge-multiple: true
       - name: 收集许可证与声明
         run: |
-          for file in LICENSE NOTICE; do
-            if [ -f "$file" ]; then
-              cp "$file" dist/
-            fi
-          done
-      - name: 校验和
+          cp LICENSE NOTICE dist/
+      - name: 校验全部发行附件
+        working-directory: dist
         run: |
-          cd dist
-          shasum -a 256 * > SHA256SUMS
-          cat SHA256SUMS
+          for asset in titangate-linux-amd64 titangate-linux-arm64 titangate-macos-arm64; do
+            test -s "$asset" && test -s "$asset.tar.gz" || exit 1
+          done
+          test -s titangate-windows-amd64.zip
+          sha256sum * > SHA256SUMS
+          sha256sum --check SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}

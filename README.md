@@ -27,16 +27,27 @@ Rust + Vue 3 构建的安全测试流量代理网关。按项目管理代理入�
 
 | 平台 | 文件 |
 | --- | --- |
-| Linux x86_64 | `titangate-linux-amd64` |
-| Linux ARM64 | `titangate-linux-arm64` |
-| macOS Apple Silicon | `titangate-macos-arm64` |
+| Windows x64 | `titangate-windows-amd64.zip` |
+| Linux x86_64 | `titangate-linux-amd64.tar.gz` |
+| Linux ARM64 | `titangate-linux-arm64.tar.gz` |
+| macOS Apple Silicon | `titangate-macos-arm64.tar.gz` |
 
-以 Linux x86_64 为例：
+Windows x64 在 PowerShell 中解压并启动：
+
+```powershell
+Expand-Archive ./titangate-windows-amd64.zip -DestinationPath ./titangate
+cd ./titangate
+.\titangate.exe --data-dir ./titangate-data --proxy-bind 127.0.0.1
+```
+
+Linux 和 macOS 使用对应平台的包名，以下以 Linux x86_64 为例：
 
 ```sh
-chmod +x ./titangate-linux-amd64
-./titangate-linux-amd64 --data-dir ./titangate-data --proxy-bind 127.0.0.1
+tar -xzf titangate-linux-amd64.tar.gz
+./titangate --data-dir ./titangate-data --proxy-bind 127.0.0.1
 ```
+
+过渡版本也提供原文件名的 Linux 和 macOS 可执行文件，已有下载脚本可继续使用。
 
 1. 打开 **http://127.0.0.1:1488**，使用 `titangate-data/.env` 中的管理员凭据登录。
 2. 新建并启动项目，在「连接配置」中复制代理 URL。
